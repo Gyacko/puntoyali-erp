@@ -4,6 +4,7 @@ import sqlite3
 from datetime import datetime
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 try:
     import libsql
@@ -338,7 +339,34 @@ st.markdown("---")
 # ==========================================
 if modulo == "🛒 Registrar Venta (Punto de Venta)":
     st.title("🛒 Punto de Venta (POS)")
-    st.caption("Facturación rápida y control automático de caja.")
+    st.caption("Facturación rápida tipo caja registradora.")
+    
+    # Script ligero para que al escribir en el buscador y presionar Tab/Enter se seleccione la opción resaltada
+    components.html("""
+        <script>
+        (function() {
+            const doc = window.parent.document;
+            if (doc._posTabHookInstalled) return;
+            doc._posTabHookInstalled = true;
+            doc.addEventListener('keydown', function(e) {
+                if (e.key === 'Tab' && !e.shiftKey) {
+                    const active = doc.activeElement;
+                    if (active && active.getAttribute('role') === 'combobox') {
+                        const listbox = doc.querySelector('[role="listbox"]');
+                        if (listbox) {
+                            const highlighted = listbox.querySelector('[aria-selected="true"]') || listbox.querySelector('[role="option"]');
+                            if (highlighted) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                highlighted.click();
+                            }
+                        }
+                    }
+                }
+            }, true);
+        })();
+        </script>
+    """, height=0, width=0)
     
     df_prod = cargar_productos()
     
@@ -346,119 +374,159 @@ if modulo == "🛒 Registrar Venta (Punto de Venta)":
         st.warning("El inventario está vacío.")
     else:
         with st.container(border=True):
-            prod_nombre = st.selectbox("Seleccionar Producto", df_prod['nombre'].tolist())
+            prod_nombre = st.selectbox(
+                "🔎 Buscar / Seleccionar Producto (Escribe, Tab/Enter para elegir)",
+                df_prod['nombre'].tolist(),
+                key="pos_buscador_prod"
+            )
             info_p = df_prod[df_prod['nombre'] == prod_nombre].iloc[0]
+            p_id_sel = int(info_p['id'])
             stock_actual = float(info_p['stock'] or 0.0)
             es_cigarrillo = int(info_p['es_cigarrillo'] or 0)
             es_pesado = int(info_p.get('es_pesado', 0) or 0)
             u_caja = float(info_p['unidades_por_caja'] or 1.0)
             precio_defecto_usd = float(info_p['precio_venta'] or 0.0)
             
+            # --- PRODUCTOS POR PESO (KILEADOS CON PRECIO/KG EDITABLE) ---
             if es_pesado == 1 or prod_nombre.strip().upper() in ["QUESO SEMIDURO", "QUESO DURO"]:
-                precio_kg_bs = precio_defecto_usd * tasa_dolar
-                st.caption(f"⚖️ Stock disponible: **{stock_actual:.3f} Kg** | Precio Ref: **${precio_defecto_usd:.2f}/Kg** ({precio_kg_bs:,.2f} Bs./Kg)")
+                precio_kg_bs_base = round(precio_defecto_usd * tasa_dolar, 2)
+                st.caption(f"⚖️ Stock: **{stock_actual:.3f} Kg** | Lista: **${precio_defecto_usd:.2f}/Kg** ({precio_kg_bs_base:,.2f} Bs./Kg)")
                 
-                col_peso, col_bs = st.columns(2)
-                with col_peso:
-                    gramos_vender = st.number_input("⚖️ Peso en Gramos (g)", min_value=1, value=250, step=50, key=f"gramos_{info_p['id']}")
+                c_p1, c_p2, c_p3 = st.columns([1.1, 1.1, 1.2])
+                with c_p1:
+                    gramos_vender = st.number_input("⚖️ Gramos (g)", min_value=1, value=250, step=50, key=f"gramos_{p_id_sel}")
+                with c_p2:
+                    precio_kg_bs_manual = st.number_input(
+                        "🏷️ Precio/Kg (Bs.)",
+                        min_value=0.0,
+                        value=float(precio_kg_bs_base),
+                        step=1.0,
+                        format="%.2f",
+                        key=f"pkg_bs_{p_id_sel}"
+                    )
                 
                 kilos_vender = gramos_vender / 1000.0
-                precio_sugerido_bs = round(kilos_vender * precio_defecto_usd * tasa_dolar, 2)
+                precio_kg_usd_efectivo = precio_kg_bs_manual / tasa_dolar if tasa_dolar > 0 else 0.0
+                subtotal_bs_peso = round(kilos_vender * precio_kg_bs_manual, 2)
+                subtotal_usd_peso = subtotal_bs_peso / tasa_dolar if tasa_dolar > 0 else 0.0
                 
-                with col_bs:
-                    monto_cobrar_bs = st.number_input("🇻🇪 Precio a cobrar (Bs.)", min_value=0.0, value=float(precio_sugerido_bs), step=1.0, format="%.2f", key=f"bs_peso_{info_p['id']}_{gramos_vender}")
+                with c_p3:
+                    st.metric("Total Ítem", f"${subtotal_usd_peso:.2f}", f"{subtotal_bs_peso:,.2f} Bs.")
                 
-                subtotal_usd_peso = monto_cobrar_bs / tasa_dolar if tasa_dolar > 0 else 0.0
-                precio_u_kg_efectivo = subtotal_usd_peso / kilos_vender if kilos_vender > 0 else 0.0
-                
-                st.info(f"🧾 **Resumen:** {kilos_vender:.3f} Kg ({gramos_vender}g) = **${subtotal_usd_peso:.2f}** ({monto_cobrar_bs:,.2f} Bs.)")
-                
-                if st.button("➕ Agregar al Carrito", type="primary"):
+                if st.button("➕ Agregar al Carrito", type="primary", key=f"add_peso_{p_id_sel}"):
                     st.session_state.carrito.append({
-                        'id': int(info_p['id']),
+                        'id': p_id_sel,
                         'nombre': f"{prod_nombre} ({gramos_vender}g)",
                         'unidades_stock': kilos_vender,
                         'cantidad_pantalla': kilos_vender,
-                        'precio_u': precio_u_kg_efectivo,
+                        'precio_u': precio_kg_usd_efectivo,
                         'subtotal': subtotal_usd_peso,
                         'es_pesado': True
                     })
-                    st.success("¡Agregado!")
                     st.rerun()
+            
+            # --- PRODUCTOS NORMALES Y DETALLADOS ---
             else:
                 if es_cigarrillo == 1:
-                    opcion_empaque = st.radio("Empaque", ["Unidad/Suelto", "Caja Cerrada"], horizontal=True)
-                    if opcion_empaque == "Unidad/Suelto" and u_caja > 0:
-                        precio_unit_calc = precio_defecto_usd / u_caja
-                        st.caption(f"Stock: {stock_actual:.1f} U | C/U: ${precio_unit_calc:.3f}")
-                    else:
-                        st.caption(f"Stock: {stock_actual:.1f} U")
+                    opcion_empaque = st.radio("Empaque", ["Unidad/Suelto", "Caja Cerrada"], horizontal=True, key=f"emp_{p_id_sel}")
+                    precio_ref_actual = (precio_defecto_usd / u_caja) if (opcion_empaque == "Unidad/Suelto" and u_caja > 0) else precio_defecto_usd
                 else:
                     opcion_empaque = "Normal"
-                    st.caption(f"Stock: {stock_actual:.1f} U")
+                    precio_ref_actual = precio_defecto_usd
+
+                c_n1, c_n2, c_n3 = st.columns([1.0, 1.2, 1.1])
+                with c_n1:
+                    cant_vender = st.number_input("Cantidad", min_value=1, value=1, step=1, key=f"cant_pos_{p_id_sel}")
+                with c_n2:
+                    precio_bs_input = st.number_input(
+                        "Precio Unit. (Bs.)",
+                        min_value=0.0,
+                        value=float(round(precio_ref_actual * tasa_dolar, 2)),
+                        step=0.50,
+                        format="%.2f",
+                        key=f"pu_bs_{p_id_sel}_{opcion_empaque}"
+                    )
+                    precio_u_final = precio_bs_input / tasa_dolar if tasa_dolar > 0 else 0.0
+                with c_n3:
+                    sub_prev_usd = cant_vender * precio_u_final
+                    sub_prev_bs = cant_vender * precio_bs_input
+                    st.metric("Subtotal", f"${sub_prev_usd:.2f}", f"{sub_prev_bs:,.2f} Bs.")
                 
-                if st.checkbox("Precio Manual"):
-                    precio_manual_bs = st.number_input("Precio en Bs.", min_value=0.0, value=round(precio_defecto_usd * tasa_dolar, 2))
-                    precio_final = precio_manual_bs / tasa_dolar if tasa_dolar > 0 else 0.0
-                else:
-                    precio_final = precio_defecto_usd
-                    st.text(f"Ref: ${precio_final:.2f}")
-                    
-                cant_vender = st.number_input("Cantidad", min_value=1, value=1, step=1)
+                st.caption(f"📦 Stock disponible: **{stock_actual:.1f} U** | Ref. Lista: **${precio_ref_actual:.2f}** ({precio_ref_actual * tasa_dolar:,.2f} Bs.)")
                 
-                if st.button("➕ Agregar al Carrito", type="primary"):
-                    if es_cigarrillo == 1:
-                        if opcion_empaque == "Caja Cerrada":
-                            factor_stock = u_caja
-                            precio_ajustado = precio_final
-                            nombre_carrito = prod_nombre
-                        else:
-                            factor_stock = 1.0
-                            precio_ajustado = precio_final / u_caja if u_caja > 0 else precio_final
-                            nombre_carrito = f"{prod_nombre} (Suelto)"
+                if st.button("➕ Agregar al Carrito", type="primary", key=f"add_norm_{p_id_sel}"):
+                    if es_cigarrillo == 1 and opcion_empaque == "Unidad/Suelto":
+                        factor_stock = 1.0
+                        nombre_carrito = f"{prod_nombre} (Suelto)"
+                    elif es_cigarrillo == 1 and opcion_empaque == "Caja Cerrada":
+                        factor_stock = u_caja
+                        nombre_carrito = prod_nombre
                     else:
                         factor_stock = 1.0
-                        precio_ajustado = precio_final
                         nombre_carrito = prod_nombre
                         
                     st.session_state.carrito.append({
-                        'id': int(info_p['id']), 
+                        'id': p_id_sel, 
                         'nombre': nombre_carrito, 
                         'unidades_stock': cant_vender * factor_stock,
                         'cantidad_pantalla': cant_vender, 
-                        'precio_u': precio_ajustado, 
-                        'subtotal': cant_vender * precio_ajustado,
+                        'precio_u': precio_u_final, 
+                        'subtotal': cant_vender * precio_u_final,
                         'es_pesado': False
                     })
-                    st.success("¡Agregado!")
                     st.rerun()
 
+        # ==============================================================
+        # --- CARRITO COMPACTO TIPO PSKLOUD (LÍNEAS JUNTAS Y EDITABLES) ---
+        # ==============================================================
         if st.session_state.carrito:
-            st.markdown("---")
-            st.markdown("### 🛍️ Carrito Actual")
+            st.markdown("#### 🧾 Detalle de Factura (Carrito)")
             
-            carrito_actualizado = []
-            for i, item in enumerate(st.session_state.carrito):
-                with st.container(border=True):
-                    st.markdown(f"**{item['nombre']}**")
+            with st.container(border=True):
+                # Cabecera compacta tipo tabla POS
+                h1, h2, h3, h4, h5 = st.columns([3.0, 1.3, 1.3, 1.6, 0.6])
+                h1.caption("**PRODUCTO**")
+                h2.caption("**CANT / GR**")
+                h3.caption("**UNIT ($/Bs)**")
+                h4.caption("**TOTAL ($/Bs)**")
+                h5.caption("**✖**")
+                
+                carrito_actualizado = []
+                for i, item in enumerate(st.session_state.carrito):
+                    c1, c2, c3, c4, c5 = st.columns([3.0, 1.3, 1.3, 1.6, 0.6], vertical_alignment="center")
                     p_u_usd = item['precio_u']
                     p_u_bs = p_u_usd * tasa_dolar
                     es_item_pesado = item.get('es_pesado', False)
                     
-                    if es_item_pesado:
-                        st.caption(f"Precio por Kg: ${p_u_usd:.2f} ({p_u_bs:,.2f} Bs./Kg)")
-                        nuevo_peso_g = st.number_input("Peso (gramos)", min_value=1, value=int(round(item['cantidad_pantalla'] * 1000)), step=10, key=f"peso_item_{i}")
-                        nueva_cant = nuevo_peso_g / 1000.0
-                        sub_usd = nueva_cant * item['precio_u']
-                    else:
-                        st.caption(f"Unitario: ${p_u_usd:.3f} ({p_u_bs:.2f} Bs.)")
-                        nueva_cant = st.number_input("Cantidad", min_value=1, value=int(item['cantidad_pantalla']), key=f"cant_item_{i}")
-                        sub_usd = nueva_cant * item['precio_u']
-                        
-                    sub_bs = sub_usd * tasa_dolar
-                    st.write(f"**Subtotal:** ${sub_usd:.2f} *({sub_bs:,.2f} Bs.)*")
+                    with c1:
+                        st.markdown(f"**{item['nombre']}**")
+                    with c2:
+                        if es_item_pesado:
+                            nuevo_peso_g = st.number_input(
+                                "g", min_value=1,
+                                value=int(round(item['cantidad_pantalla'] * 1000)),
+                                step=25, key=f"peso_item_{i}", label_visibility="collapsed"
+                            )
+                            nueva_cant = nuevo_peso_g / 1000.0
+                        else:
+                            nueva_cant = st.number_input(
+                                "cant", min_value=1,
+                                value=int(item['cantidad_pantalla']),
+                                step=1, key=f"cant_item_{i}", label_visibility="collapsed"
+                            )
                     
-                    eliminar = st.button("🗑️ Quitar artículo", key=f"del_item_{i}")
+                    sub_usd = nueva_cant * p_u_usd
+                    sub_bs = sub_usd * tasa_dolar
+                    
+                    with c3:
+                        if es_item_pesado:
+                            st.markdown(f"${p_u_usd:.2f}/Kg<br><span style='font-size:0.8em;color:gray;'>{p_u_bs:,.2f} Bs</span>", unsafe_allow_html=True)
+                        else:
+                            st.markdown(f"${p_u_usd:.2f}<br><span style='font-size:0.8em;color:gray;'>{p_u_bs:,.2f} Bs</span>", unsafe_allow_html=True)
+                    with c4:
+                        st.markdown(f"**${sub_usd:.2f}**<br><span style='font-size:0.85em;color:#2e7d32;font-weight:600;'>{sub_bs:,.2f} Bs.</span>", unsafe_allow_html=True)
+                    with c5:
+                        eliminar = st.button("🗑️", key=f"del_item_{i}", help="Quitar línea")
                     
                     if not eliminar:
                         factor_unitario = item['unidades_stock'] / item['cantidad_pantalla'] if item['cantidad_pantalla'] > 0 else 1.0
@@ -477,10 +545,9 @@ if modulo == "🛒 Registrar Venta (Punto de Venta)":
                 total_usd = sum(item['subtotal'] for item in st.session_state.carrito)
                 total_bs = total_usd * tasa_dolar
                 
-                st.markdown("---")
                 col_usd, col_bs = st.columns(2)
-                col_usd.metric("TOTAL NETO", f"${total_usd:.2f}")
-                col_bs.metric("TOTAL BS", f"{total_bs:.2f} Bs.")
+                col_usd.metric("💵 TOTAL DÓLARES", f"${total_usd:.2f}")
+                col_bs.metric("🇻🇪 TOTAL BOLÍVARES", f"{total_bs:,.2f} Bs.")
                 
                 with st.container(border=True):
                     st.subheader("💳 Cierre Financiero")
@@ -564,51 +631,53 @@ if modulo == "🛒 Registrar Venta (Punto de Venta)":
                         monto_ingreso_caja = total_usd if total_usd > 0 else 0.0
                         metodo_final_str = "Pago Mixto"
 
-                    if st.button("🗑️ Cancelar Venta"):
-                        st.session_state.carrito = []
-                        st.rerun()
-                        
-                    if st.button("✅ Registrar Venta", type="primary", disabled=bloquear_registro):
-                        conn = conectar_db()
-                        try:
-                            cursor = conn.cursor()
-                            ahora_exacto = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                            
-                            cursor.execute("""INSERT INTO ventas_maestro 
-                                (fecha, subtotal, impuesto, total, metodo_pago, cliente, monto_efectivo_usd, monto_efectivo_bs, monto_pago_movil, monto_punto) 
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                                (ahora_exacto, total_usd, 0.0, monto_ingreso_caja, metodo_final_str, cliente_name, m_ef_usd, m_ef_bs, m_pm, m_ptv))
-                            venta_id = cursor.lastrowid
-                            
-                            detalles_compra = ", ".join([
-                                f"{item['nombre']}" if item.get('es_pesado') else f"{item['cantidad_pantalla']}x {item['nombre']}" 
-                                for item in st.session_state.carrito
-                            ])
-                            
-                            detalles_rows = [(venta_id, item['id'], item['cantidad_pantalla'], item['precio_u'], item['unidades_stock']) for item in st.session_state.carrito]
-                            stock_rows = [(item['unidades_stock'], item['id']) for item in st.session_state.carrito]
-                            cursor.executemany("INSERT INTO ventas_detalle (venta_id, producto_id, cantidad, precio_unitario, unidades_stock) VALUES (?, ?, ?, ?, ?)", detalles_rows)
-                            cursor.executemany("UPDATE productos SET stock = stock - ? WHERE id = ?", stock_rows)
+                    col_acc1, col_acc2 = st.columns([1, 2])
+                    with col_acc1:
+                        if st.button("🗑️ Vaciar"):
+                            st.session_state.carrito = []
+                            st.rerun()
+                    with col_acc2:
+                        if st.button("✅ Registrar Venta", type="primary", disabled=bloquear_registro):
+                            conn = conectar_db()
+                            try:
+                                cursor = conn.cursor()
+                                ahora_exacto = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                                 
-                            if not pago_mixto and metodo_pago == "Fiado (Crédito)":
-                                cursor.execute("SELECT id, detalles FROM deudas WHERE cliente = ? AND saldo_pendiente >= 0.01", (cliente_name,))
-                                deuda_existente = cursor.fetchone()
+                                cursor.execute("""INSERT INTO ventas_maestro 
+                                    (fecha, subtotal, impuesto, total, metodo_pago, cliente, monto_efectivo_usd, monto_efectivo_bs, monto_pago_movil, monto_punto) 
+                                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                    (ahora_exacto, total_usd, 0.0, monto_ingreso_caja, metodo_final_str, cliente_name, m_ef_usd, m_ef_bs, m_pm, m_ptv))
+                                venta_id = cursor.lastrowid
                                 
-                                if deuda_existente:
-                                    nuevos_detalles = f"{deuda_existente[1]} | + {detalles_compra}" if deuda_existente[1] else detalles_compra
-                                    cursor.execute("UPDATE deudas SET monto_total = monto_total + ?, saldo_pendiente = saldo_pendiente + ?, ultima_actualizacion = ?, detalles = ? WHERE id = ?",
-                                                   (total_usd, total_usd, ahora_exacto, nuevos_detalles, int(deuda_existente[0])))
-                                else:
-                                    cursor.execute("INSERT INTO deudas (cliente, monto_total, saldo_pendiente, fecha_origen, ultima_actualizacion, detalles) VALUES (?, ?, ?, ?, ?, ?)",
-                                                   (cliente_name, total_usd, total_usd, ahora_exacto, ahora_exacto, detalles_compra))
+                                detalles_compra = ", ".join([
+                                    f"{item['nombre']}" if item.get('es_pesado') else f"{item['cantidad_pantalla']}x {item['nombre']}" 
+                                    for item in st.session_state.carrito
+                                ])
                                 
-                            conn.commit()
-                        finally:
-                            conn.close()
-                        st.session_state.carrito = []
-                        limpiar_caches()
-                        st.success("🎉 ¡Venta procesada con éxito!")
-                        st.rerun()
+                                detalles_rows = [(venta_id, item['id'], item['cantidad_pantalla'], item['precio_u'], item['unidades_stock']) for item in st.session_state.carrito]
+                                stock_rows = [(item['unidades_stock'], item['id']) for item in st.session_state.carrito]
+                                cursor.executemany("INSERT INTO ventas_detalle (venta_id, producto_id, cantidad, precio_unitario, unidades_stock) VALUES (?, ?, ?, ?, ?)", detalles_rows)
+                                cursor.executemany("UPDATE productos SET stock = stock - ? WHERE id = ?", stock_rows)
+                                    
+                                if not pago_mixto and metodo_pago == "Fiado (Crédito)":
+                                    cursor.execute("SELECT id, detalles FROM deudas WHERE cliente = ? AND saldo_pendiente >= 0.01", (cliente_name,))
+                                    deuda_existente = cursor.fetchone()
+                                    
+                                    if deuda_existente:
+                                        nuevos_detalles = f"{deuda_existente[1]} | + {detalles_compra}" if deuda_existente[1] else detalles_compra
+                                        cursor.execute("UPDATE deudas SET monto_total = monto_total + ?, saldo_pendiente = saldo_pendiente + ?, ultima_actualizacion = ?, detalles = ? WHERE id = ?",
+                                                       (total_usd, total_usd, ahora_exacto, nuevos_detalles, int(deuda_existente[0])))
+                                    else:
+                                        cursor.execute("INSERT INTO deudas (cliente, monto_total, saldo_pendiente, fecha_origen, ultima_actualizacion, detalles) VALUES (?, ?, ?, ?, ?, ?)",
+                                                       (cliente_name, total_usd, total_usd, ahora_exacto, ahora_exacto, detalles_compra))
+                                    
+                                conn.commit()
+                            finally:
+                                conn.close()
+                            st.session_state.carrito = []
+                            limpiar_caches()
+                            st.success("🎉 ¡Venta procesada con éxito!")
+                            st.rerun()
 
 # ==========================================
 # MÓDULO: INVENTARIO Y PRODUCTOS
