@@ -928,73 +928,204 @@ elif modulo == "📦 Inventario y Productos":
 # ==========================================
 elif modulo == "📊 Dashboard / Cierre Caja":
     st.title("📊 Panel de Control y Cierre de Caja")
-    st.caption("Métricas financieras y arqueo diario.")
+    st.caption(f"Métricas financieras reales del día · Tasa aplicada: **{tasa_dolar:,.2f} Bs./$**")
     
-    fecha_seleccionada = st.date_input("📅 Día:", value=datetime.now())
+    fecha_seleccionada = st.date_input("📅 Seleccionar Día:", value=datetime.now())
     hoy = fecha_seleccionada.strftime("%Y-%m-%d")
     param_hoy = f"{hoy}%"
     
+    # 1. Consultar ventas / movimientos del día
     df_ventas_hoy = consultar_df("SELECT * FROM ventas_maestro WHERE fecha LIKE ?", (param_hoy,))
-    df_egresos_hoy = consultar_df("SELECT total FROM egresos_maestro WHERE fecha LIKE ?", (param_hoy,))
-    df_costos_hoy = consultar_df("""
-        SELECT SUM(
+    
+    # 2. Consultar costo unitario de cada detalle vendido hoy (separando contado vs fiado)
+    df_detalles_hoy = consultar_df("""
+        SELECT 
+            vm.id AS venta_id,
+            vm.metodo_pago,
+            vm.subtotal AS venta_subtotal,
+            vm.total AS venta_total,
             COALESCE(vd.unidades_stock, vd.cantidad) * (
                 CASE 
                     WHEN p.es_cigarrillo = 1 AND p.unidades_por_caja > 0 THEN p.costo_insumo / p.unidades_por_caja 
                     ELSE p.costo_insumo 
                 END
-            )
-        ) as costo_total 
-        FROM ventas_detalle vd 
-        JOIN productos p ON vd.producto_id = p.id 
-        JOIN ventas_maestro vm ON vd.venta_id = vm.id 
-        WHERE vm.fecha LIKE ? 
-          AND vm.metodo_pago != 'Consumo Interno' 
+            ) AS costo_linea
+        FROM ventas_detalle vd
+        JOIN productos p ON vd.producto_id = p.id
+        JOIN ventas_maestro vm ON vd.venta_id = vm.id
+        WHERE vm.fecha LIKE ?
+          AND vm.metodo_pago != 'Consumo Interno'
           AND vm.metodo_pago NOT LIKE 'Abono%'
     """, (param_hoy,))
     
+    # 3. Consultar gastos y compras del día
+    df_egresos_hoy = consultar_df("""
+        SELECT tipo_gasto, proveedor, total, origen_fondo,
+               monto_efectivo_usd, monto_efectivo_bs, monto_bancos_bs
+        FROM egresos_maestro
+        WHERE fecha LIKE ?
+    """, (param_hoy,))
+
+    # --- CÁLCULOS VENTAS DE CONTADO VS FIADO ---
     if not df_ventas_hoy.empty:
-        df_ventas_comerciales = df_ventas_hoy[(~df_ventas_hoy['metodo_pago'].str.startswith('Abono', na=False)) & (df_ventas_hoy['metodo_pago'] != 'Consumo Interno')]
+        df_contado = df_ventas_hoy[
+            (~df_ventas_hoy['metodo_pago'].str.startswith('Abono', na=False)) &
+            (df_ventas_hoy['metodo_pago'] != 'Consumo Interno') &
+            (df_ventas_hoy['metodo_pago'] != 'Fiado (Crédito)')
+        ]
+        df_fiado = df_ventas_hoy[df_ventas_hoy['metodo_pago'] == 'Fiado (Crédito)']
         df_abonos = df_ventas_hoy[df_ventas_hoy['metodo_pago'].str.startswith('Abono', na=False)]
     else:
-        df_ventas_comerciales = pd.DataFrame(columns=['subtotal', 'total', 'metodo_pago'])
+        df_contado = pd.DataFrame(columns=['subtotal', 'total', 'metodo_pago'])
+        df_fiado = pd.DataFrame(columns=['subtotal', 'total', 'metodo_pago'])
         df_abonos = pd.DataFrame(columns=['subtotal', 'total', 'metodo_pago'])
-        
-    valor_mercancia_despachada = df_ventas_comerciales['subtotal'].sum() if not df_ventas_comerciales.empty else 0.0
-    costo_mercancia = float(df_costos_hoy.iloc[0]['costo_total']) if not df_costos_hoy.empty and pd.notna(df_costos_hoy.iloc[0]['costo_total']) else 0.0
-    egresos_hoy = df_egresos_hoy['total'].sum() if not df_egresos_hoy.empty else 0.0
-    
-    comisiones_punto_descontadas = df_ventas_comerciales['subtotal'].sum() - df_ventas_comerciales['total'].sum()
-    ganancia_neta = valor_mercancia_despachada - comisiones_punto_descontadas - costo_mercancia - egresos_hoy
-    
-    dinero_ventas = df_ventas_comerciales['total'].sum() if not df_ventas_comerciales.empty else 0.0
-    dinero_abonos = df_abonos['total'].sum() if not df_abonos.empty else 0.0
-    caja_final = dinero_ventas + dinero_abonos - egresos_hoy
 
-    st.markdown("### 📈 Rendimiento del Día")
-    st.metric("📦 Valor Despachado", f"${valor_mercancia_despachada:.2f}")
-    st.metric("📉 Costo de Mercancía Vendida", f"${costo_mercancia:.2f}")
-    st.metric("📤 Egresos", f"${egresos_hoy:.2f}")
-    
-    if ganancia_neta >= 0:
-        st.metric("💰 GANANCIA REAL", f"${ganancia_neta:.2f}")
+    if not df_detalles_hoy.empty:
+        costo_contado_usd = float(df_detalles_hoy[df_detalles_hoy['metodo_pago'] != 'Fiado (Crédito)']['costo_linea'].sum())
+        costo_fiado_usd = float(df_detalles_hoy[df_detalles_hoy['metodo_pago'] == 'Fiado (Crédito)']['costo_linea'].sum())
     else:
-        st.metric("🚨 PÉRDIDA", f"${ganancia_neta:.2f}", delta_color="inverse")
-        
-    st.markdown("---")
-    st.markdown("### 💵 Arqueo por Método")
-    efectivo_usd_total = df_ventas_hoy['monto_efectivo_usd'].sum() if ('monto_efectivo_usd' in df_ventas_hoy.columns and not df_ventas_hoy.empty) else 0.0
-    efectivo_bs_nominal = df_ventas_hoy['monto_efectivo_bs'].sum() if ('monto_efectivo_bs' in df_ventas_hoy.columns and not df_ventas_hoy.empty) else 0.0
-    pago_movil_nominal = df_ventas_hoy['monto_pago_movil'].sum() if ('monto_pago_movil' in df_ventas_hoy.columns and not df_ventas_hoy.empty) else 0.0
-    punto_neto_nominal = df_ventas_hoy['monto_punto'].sum() if ('monto_punto' in df_ventas_hoy.columns and not df_ventas_hoy.empty) else 0.0
+        costo_contado_usd = 0.0
+        costo_fiado_usd = 0.0
 
-    st.write(f"- 💵 Ef. USD: **${efectivo_usd_total:.2f}**")
-    st.write(f"- 🇻🇪 Ef. Bs: **{efectivo_bs_nominal:,.2f} Bs.**")
-    st.write(f"- 📱 Pago Móvil: **{pago_movil_nominal:,.2f} Bs.**")
-    st.write(f"- 💳 Punto Neto: **{punto_neto_nominal:,.2f} Bs.**")
-    
-    st.markdown("---")
-    st.metric("⚖️ BALANCE ESPERADO EN CAJA", f"${caja_final:.2f}")
+    # Contado (efectivo, punto, pago móvil, mixto)
+    vendido_contado_bruto_usd = float(df_contado['subtotal'].sum()) if not df_contado.empty else 0.0
+    vendido_contado_neto_usd = float(df_contado['total'].sum()) if not df_contado.empty else 0.0
+    comision_punto_usd = max(0.0, vendido_contado_bruto_usd - vendido_contado_neto_usd)
+    ganancia_contado_usd = vendido_contado_neto_usd - costo_contado_usd
+
+    # Fiado (despachado a crédito)
+    despachado_fiado_usd = float(df_fiado['subtotal'].sum()) if not df_fiado.empty else 0.0
+    ganancia_fiado_usd = despachado_fiado_usd - costo_fiado_usd
+
+    # Abonos / Pagos de fiados cobrados hoy
+    abonos_bruto_usd = float(df_abonos['subtotal'].sum()) if not df_abonos.empty else 0.0
+    abonos_neto_usd = float(df_abonos['total'].sum()) if not df_abonos.empty else 0.0
+    comision_abonos_usd = max(0.0, abonos_bruto_usd - abonos_neto_usd)
+    # Margen promedio histórico de la cartera/inventario para estimar utilidad realizada en el cobro
+    df_margen_prom = consultar_df("""
+        SELECT COALESCE(AVG(
+            CASE WHEN precio_venta > 0 AND costo_insumo >= 0 
+                 THEN (precio_venta - costo_insumo) / precio_venta 
+                 ELSE 0.25 END
+        ), 0.25) AS margen_prom
+        FROM productos WHERE precio_venta > 0
+    """)
+    margen_prom = float(df_margen_prom.iloc[0]['margen_prom']) if not df_margen_prom.empty else 0.25
+    ganancia_abonos_est_usd = (abonos_bruto_usd * margen_prom) - comision_abonos_usd
+
+    # Gastos del día (separando gastos operativos de compras de mercancía)
+    if not df_egresos_hoy.empty:
+        gastos_operativos_usd = float(df_egresos_hoy[df_egresos_hoy['tipo_gasto'] != 'Compra de Mercancía / Insumos']['total'].sum())
+        compras_mercancia_usd = float(df_egresos_hoy[df_egresos_hoy['tipo_gasto'] == 'Compra de Mercancía / Insumos']['total'].sum())
+        egresos_totales_usd = float(df_egresos_hoy['total'].sum())
+        egr_ef_usd = float(df_egresos_hoy['monto_efectivo_usd'].sum())
+        egr_ef_bs = float(df_egresos_hoy['monto_efectivo_bs'].sum())
+        egr_bancos_bs = float(df_egresos_hoy['monto_bancos_bs'].sum())
+    else:
+        gastos_operativos_usd = 0.0
+        compras_mercancia_usd = 0.0
+        egresos_totales_usd = 0.0
+        egr_ef_usd = 0.0
+        egr_ef_bs = 0.0
+        egr_bancos_bs = 0.0
+
+    # Totales consolidados
+    total_despachado_dia_usd = vendido_contado_bruto_usd + despachado_fiado_usd
+    ganancia_bruta_ventas_usd = ganancia_contado_usd + ganancia_fiado_usd
+    ganancia_neta_real_usd = ganancia_contado_usd - gastos_operativos_usd
+
+    # Arqueo real de caja del día (Ingresos cobrados hoy menos egresos pagados hoy por vía)
+    ing_ef_usd = float(df_ventas_hoy['monto_efectivo_usd'].sum()) if ('monto_efectivo_usd' in df_ventas_hoy.columns and not df_ventas_hoy.empty) else 0.0
+    ing_ef_bs = float(df_ventas_hoy['monto_efectivo_bs'].sum()) if ('monto_efectivo_bs' in df_ventas_hoy.columns and not df_ventas_hoy.empty) else 0.0
+    ing_pm_bs = float(df_ventas_hoy['monto_pago_movil'].sum()) if ('monto_pago_movil' in df_ventas_hoy.columns and not df_ventas_hoy.empty) else 0.0
+    ing_ptv_bs = float(df_ventas_hoy['monto_punto'].sum()) if ('monto_punto' in df_ventas_hoy.columns and not df_ventas_hoy.empty) else 0.0
+
+    neto_ef_usd = ing_ef_usd - egr_ef_usd
+    neto_ef_bs = ing_ef_bs - egr_ef_bs
+    neto_bancos_bs = (ing_pm_bs + ing_ptv_bs) - egr_bancos_bs
+    caja_real_total_usd = neto_ef_usd + ((neto_ef_bs + neto_bancos_bs) / tasa_dolar if tasa_dolar > 0 else 0.0)
+    caja_real_total_bs = caja_real_total_usd * tasa_dolar
+
+    def fmt_dual(usd_val):
+        return f"${usd_val:,.2f}", f"{usd_val * tasa_dolar:,.2f} Bs."
+
+    # ==========================================================
+    # BLOQUE 1: RESUMEN EJECUTIVO DEL DÍA
+    # ==========================================================
+    st.markdown("### 📌 Resumen General del Día")
+    r1, r2, r3, r4 = st.columns(4)
+    u, b = fmt_dual(total_despachado_dia_usd)
+    r1.metric("🛍️ Total Despachado", u, b)
+    u, b = fmt_dual(ganancia_contado_usd)
+    r2.metric("📈 Ganancia Contado", u, b)
+    u, b = fmt_dual(gastos_operativos_usd)
+    r3.metric("💸 Gastos Operativos", u, b)
+    u, b = fmt_dual(ganancia_neta_real_usd)
+    r4.metric("🏆 Utilidad Neta (Contado - Gastos)", u, b)
+
+    # ==========================================================
+    # BLOQUE 2: DESGLOSE POR OPERACIÓN (CONTADO / FIADO / ABONOS)
+    # ==========================================================
+    st.markdown("### 🧾 Desglose Operativo (Dólares y Bolívares)")
+    col_op1, col_op2, col_op3 = st.columns(3)
+
+    with col_op1:
+        with st.container(border=True):
+            st.markdown("#### 💵 1. Ventas al Contado")
+            st.write(f"• **Vendido Bruto:** ${vendido_contado_bruto_usd:,.2f} *({vendido_contado_bruto_usd * tasa_dolar:,.2f} Bs.)*")
+            st.write(f"• **Comisión Punto (2%):** -${comision_punto_usd:,.2f} *(-{comision_punto_usd * tasa_dolar:,.2f} Bs.)*")
+            st.write(f"• **Costo Mercancía:** -${costo_contado_usd:,.2f} *(-{costo_contado_usd * tasa_dolar:,.2f} Bs.)*")
+            st.markdown("---")
+            st.success(f"**Ganancia Contado:** ${ganancia_contado_usd:,.2f} **({ganancia_contado_usd * tasa_dolar:,.2f} Bs.)**")
+
+    with col_op2:
+        with st.container(border=True):
+            st.markdown("#### 📋 2. Despachado Fiado")
+            st.write(f"• **Total Fiado Hoy:** ${despachado_fiado_usd:,.2f} *({despachado_fiado_usd * tasa_dolar:,.2f} Bs.)*")
+            st.write(f"• **Costo Mercancía:** -${costo_fiado_usd:,.2f} *(-{costo_fiado_usd * tasa_dolar:,.2f} Bs.)*")
+            st.write("• **Estado:** *Por cobrar en cartera*")
+            st.markdown("---")
+            st.info(f"**Ganancia Proyectada:** ${ganancia_fiado_usd:,.2f} **({ganancia_fiado_usd * tasa_dolar:,.2f} Bs.)**")
+
+    with col_op3:
+        with st.container(border=True):
+            st.markdown("#### 🤝 3. Cobros / Abonos de Fiados")
+            st.write(f"• **Cobrado Bruto:** ${abonos_bruto_usd:,.2f} *({abonos_bruto_usd * tasa_dolar:,.2f} Bs.)*")
+            st.write(f"• **Neto Recibido:** ${abonos_neto_usd:,.2f} *({abonos_neto_usd * tasa_dolar:,.2f} Bs.)*")
+            st.write(f"• **Margen Ref. ({margen_prom*100:.0f}%):** ~${ganancia_abonos_est_usd:,.2f}")
+            st.markdown("---")
+            st.success(f"**Ganancia en Cobro:** ~${ganancia_abonos_est_usd:,.2f} **({ganancia_abonos_est_usd * tasa_dolar:,.2f} Bs.)**")
+
+    # ==========================================================
+    # BLOQUE 3: GASTOS Y REPOSICIÓN DEL DÍA
+    # ==========================================================
+    st.markdown("### 📤 Salidas de Dinero del Día")
+    g1, g2, g3 = st.columns(3)
+    u, b = fmt_dual(gastos_operativos_usd)
+    g1.metric("🧾 Gastos Operativos", u, b)
+    u, b = fmt_dual(compras_mercancia_usd)
+    g2.metric("📦 Compra Mercancía (Stock)", u, b)
+    u, b = fmt_dual(egresos_totales_usd)
+    g3.metric("🔻 Total Egresos del Día", u, b)
+
+    # ==========================================================
+    # BLOQUE 4: ARQUEO REAL DE CAJA Y BANCOS DEL DÍA
+    # ==========================================================
+    st.markdown("### 🏦 Dinero Real en Caja y Bancos (Hoy)")
+    with st.container(border=True):
+        a1, a2, a3, a4 = st.columns(4)
+        a1.metric("💵 Efectivo USD (Neto)", f"${neto_ef_usd:,.2f}", f"{neto_ef_usd * tasa_dolar:,.2f} Bs.")
+        a2.metric("🇻🇪 Efectivo Bs. (Neto)", f"{neto_ef_bs:,.2f} Bs.", f"${(neto_ef_bs / tasa_dolar if tasa_dolar > 0 else 0.0):,.2f}")
+        a3.metric("📱 Pago Móvil (Ingresos)", f"{ing_pm_bs:,.2f} Bs.", f"${(ing_pm_bs / tasa_dolar if tasa_dolar > 0 else 0.0):,.2f}")
+        a4.metric("💳 Punto Neto (-2%)", f"{ing_ptv_bs:,.2f} Bs.", f"${(ing_ptv_bs / tasa_dolar if tasa_dolar > 0 else 0.0):,.2f}")
+
+        if egr_bancos_bs > 0:
+            st.caption(f"ℹ️ Pagos desde Banco/PM hoy: **-{egr_bancos_bs:,.2f} Bs.** | Neto Bancos del día: **{neto_bancos_bs:,.2f} Bs.** (${(neto_bancos_bs / tasa_dolar if tasa_dolar > 0 else 0.0):,.2f})")
+
+        st.markdown("---")
+        tot_c1, tot_c2 = st.columns(2)
+        tot_c1.metric("⚖️ DINERO REAL TOTAL EN CAJA ($)", f"${caja_real_total_usd:,.2f}", "Ingresos cobrados - Egresos pagados hoy")
+        tot_c2.metric("⚖️ DINERO REAL TOTAL EN CAJA (Bs.)", f"{caja_real_total_bs:,.2f} Bs.", f"A tasa {tasa_dolar:,.2f} Bs./$")
 
     if st.button("🏁 EJECUTAR CIERRE DE CAJA DIARIO", type="primary"):
         conn = conectar_db()
@@ -1003,7 +1134,7 @@ elif modulo == "📊 Dashboard / Cierre Caja":
             cursor.execute("""INSERT INTO cierres_diarios 
                 (fecha, ganancia_neta, efectivo_usd, efectivo_bs, punto_neto, pago_movil_transferencia, balance_total_usd) 
                 VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (hoy, ganancia_neta, efectivo_usd_total, efectivo_bs_nominal, punto_neto_nominal, pago_movil_nominal, caja_final))
+                (hoy, ganancia_neta_real_usd, neto_ef_usd, neto_ef_bs, ing_ptv_bs, ing_pm_bs, caja_real_total_usd))
             conn.commit()
         finally:
             conn.close()
