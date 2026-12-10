@@ -1,9 +1,9 @@
 import os
-import streamlit as st
-import sqlite3
-import pandas as pd
-from datetime import datetime
 import io
+import sqlite3
+from datetime import datetime
+import pandas as pd
+import streamlit as st
 
 try:
     import libsql
@@ -15,18 +15,13 @@ st.set_page_config(page_title="Punto Yali - ERP", layout="wide")
 
 st.markdown("""
     <style>
-    /* Ocultar elementos predeterminados de Streamlit para una vista limpia */
     #MainMenu {visibility: hidden;}
     footer {visibility: hidden;}
     header {visibility: hidden;}
-    
-    /* Espaciado general optimizado para pantallas táctiles */
     .block-container {
         padding-top: 1rem;
         padding-bottom: 2rem;
     }
-
-    /* Tarjetas y contenedores con diseño minimalista moderno */
     div[data-testid="stVerticalBlock"] > div[style*="border"] {
         border-radius: 12px;
         border: 1px solid rgba(128, 128, 128, 0.15);
@@ -34,8 +29,6 @@ st.markdown("""
         background-color: rgba(255, 255, 255, 0.015);
         box-shadow: 0 4px 12px rgba(0, 0, 0, 0.03);
     }
-
-    /* Botones más grandes y cómodos para presionar en el celular */
     .stButton button {
         border-radius: 8px;
         font-weight: 600;
@@ -43,8 +36,6 @@ st.markdown("""
         height: 3rem;
         transition: all 0.2s ease-in-out;
     }
-    
-    /* Métricas con diseño limpio */
     div[data-testid="stMetric"] {
         background-color: rgba(128, 128, 128, 0.03);
         padding: 12px;
@@ -54,236 +45,270 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-# --- CONFIGURACIÓN DE BASE DE DATOS (HÍBRIDA: LOCAL O TURSO) ---
-def conectar_db():
-    usar_turso = False
+# --- CONEXIÓN A BASE DE DATOS (CON CACHÉ DE CONFIGURACIÓN REMOTA) ---
+@st.cache_resource
+def _obtener_config_db():
     turso_url = None
-    turso_token = None
-    
-    try:
-        if "TURSO_URL" in st.secrets and libsql is not None:
-            turso_url = st.secrets["TURSO_URL"]
-            turso_token = st.secrets.get("TURSO_TOKEN", "")
-            usar_turso = True
-    except Exception:
-        pass
-        
-    if not usar_turso and libsql is not None:
-        if os.getenv("TURSO_URL"):
-            turso_url = os.getenv("TURSO_URL")
-            turso_token = os.getenv("TURSO_TOKEN", "")
-            usar_turso = True
-
-    if usar_turso and turso_url:
-        conn = libsql.connect(
-            database=turso_url,
-            auth_token=turso_token
-        )
-    else:
-        conn = sqlite3.connect('sistema_negocio.db', timeout=10, check_same_thread=False)
+    turso_token = ""
+    if libsql is not None:
         try:
-            conn.execute("PRAGMA journal_mode = WAL;")
-            conn.execute("PRAGMA synchronous = NORMAL;")
+            if "TURSO_URL" in st.secrets:
+                turso_url = st.secrets["TURSO_URL"]
+                turso_token = st.secrets.get("TURSO_TOKEN", "")
         except Exception:
             pass
+        if not turso_url and os.getenv("TURSO_URL"):
+            turso_url = os.getenv("TURSO_URL")
+            turso_token = os.getenv("TURSO_TOKEN", "")
+    return bool(turso_url), turso_url, turso_token
+
+def conectar_db():
+    usar_turso, turso_url, turso_token = _obtener_config_db()
+    if usar_turso:
+        return libsql.connect(database=turso_url, auth_token=turso_token)
+    conn = sqlite3.connect('sistema_negocio.db', timeout=10, check_same_thread=False)
+    try:
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+    except Exception:
+        pass
     return conn
 
+def consultar_df(query, params=()):
+    conn = conectar_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(query, params)
+        rows = cursor.fetchall()
+        cols = [desc[0] for desc in cursor.description] if cursor.description else []
+        return pd.DataFrame(rows, columns=cols)
+    finally:
+        conn.close()
+
+def limpiar_caches():
+    cargar_productos.clear()
+    cargar_categorias.clear()
+    cargar_deudas_activas.clear()
+    cargar_cierres.clear()
+
 def parse_float(val, default=0.0):
-    """Conversor inteligente para aceptar puntos y comas en los inputs de texto"""
     if val is None:
         return default
     if isinstance(val, (int, float)):
         return float(val)
     try:
-        s = str(val).strip().replace(',', '.')
-        return float(s)
+        return float(str(val).strip().replace(',', '.'))
     except ValueError:
         return default
 
-def inicializar_db():
+# --- INICIALIZACIÓN Y MIGRACIÓN ÚNICA POR INSTANCIA DEL SERVIDOR ---
+@st.cache_resource
+def preparar_base_de_datos():
     conn = conectar_db()
-    cursor = conn.cursor()
-    
-    # Tablas principales
-    cursor.execute('''CREATE TABLE IF NOT EXISTS cierres_diarios (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, 
-        fecha TEXT, 
-        ganancia_neta REAL,
-        efectivo_usd REAL,
-        efectivo_bs REAL,
-        punto_neto REAL,
-        pago_movil_transferencia REAL,
-        balance_total_usd REAL
-    )''')
-    cursor.execute('''CREATE TABLE IF NOT EXISTS productos (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, 
-        nombre TEXT UNIQUE, 
-        categoria TEXT, 
-        precio_venta REAL, 
-        costo_insumo REAL, 
-        porcentaje_ganancia REAL DEFAULT 0,
-        aplica_iva INTEGER DEFAULT 0,
-        stock REAL
-    )''')
-    cursor.execute('''CREATE TABLE IF NOT EXISTS ventas_maestro (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, 
-        fecha TEXT, 
-        subtotal REAL, 
-        impuesto REAL, 
-        total REAL, 
-        metodo_pago TEXT, 
-        cliente TEXT,
-        monto_efectivo_usd REAL DEFAULT 0,
-        monto_efectivo_bs REAL DEFAULT 0,
-        monto_pago_movil REAL DEFAULT 0,
-        monto_punto REAL DEFAULT 0
-    )''')
-    cursor.execute('''CREATE TABLE IF NOT EXISTS ventas_detalle (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, 
-        venta_id INTEGER, 
-        producto_id INTEGER, 
-        cantidad REAL, 
-        precio_unitario REAL,
-        unidades_stock REAL DEFAULT 1,
-        FOREIGN KEY(venta_id) REFERENCES ventas_maestro(id), 
-        FOREIGN KEY(producto_id) REFERENCES productos(id)
-    )''')
-    cursor.execute('''CREATE TABLE IF NOT EXISTS egresos_maestro (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, 
-        fecha TEXT, 
-        proveedor TEXT, 
-        tipo_gasto TEXT, 
-        subtotal REAL, 
-        porcentaje_impuesto REAL, 
-        monto_impuesto REAL, 
-        total REAL,
-        origen_fondo TEXT DEFAULT 'Banco Bs.',
-        monto_efectivo_usd REAL DEFAULT 0,
-        monto_efectivo_bs REAL DEFAULT 0,
-        monto_bancos_bs REAL DEFAULT 0
-    )''')
-    cursor.execute('''CREATE TABLE IF NOT EXISTS egresos_detalle (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, 
-        egreso_id INTEGER, 
-        producto_id INTEGER, 
-        cantidad INTEGER, 
-        costo_unitario REAL, 
-        FOREIGN KEY(egreso_id) REFERENCES egresos_maestro(id), 
-        FOREIGN KEY(producto_id) REFERENCES productos(id)
-    )''')
-    cursor.execute('''CREATE TABLE IF NOT EXISTS deudas (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, 
-        cliente TEXT, 
-        monto_total REAL, 
-        saldo_pendiente REAL, 
-        fecha_origen TEXT, 
-        ultima_actualizacion TEXT,
-        detalles TEXT DEFAULT ''
-    )''')
-    cursor.execute('''CREATE TABLE IF NOT EXISTS prestamos_personales (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        fecha TEXT,
-        persona TEXT,
-        monto REAL,
-        concepto TEXT,
-        estado TEXT DEFAULT 'Pendiente'
-    )''')
-    cursor.execute('''CREATE TABLE IF NOT EXISTS historial_inventario (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, 
-        producto_id INTEGER, 
-        producto_nombre TEXT, 
-        fecha TEXT, 
-        stock_anterior REAL, 
-        stock_nuevo REAL, 
-        motivo TEXT
-    )''')
-    cursor.execute('''CREATE TABLE IF NOT EXISTS movimientos_capital (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        fecha TEXT,
-        tipo TEXT,
-        efectivo_usd REAL DEFAULT 0,
-        efectivo_bs REAL DEFAULT 0,
-        bancos_bs REAL DEFAULT 0,
-        concepto TEXT
-    )''')
-    
-    cursor.execute('''CREATE TABLE IF NOT EXISTS categorias (id INTEGER PRIMARY KEY AUTOINCREMENT, nombre TEXT UNIQUE)''')
-    cursor.execute('''CREATE TABLE IF NOT EXISTS notas_generales (id INTEGER PRIMARY KEY AUTOINCREMENT, fecha TEXT, nota TEXT)''')
-    cursor.execute('''CREATE TABLE IF NOT EXISTS configuracion (clave TEXT PRIMARY KEY, valor TEXT)''')
-    
-    cursor.execute("SELECT COUNT(*) FROM configuracion WHERE clave = 'tasa_dolar'")
-    if cursor.fetchone()[0] == 0:
-        cursor.execute("INSERT INTO configuracion (clave, valor) VALUES ('tasa_dolar', '880.0')")
+    try:
+        cursor = conn.cursor()
+        cursor.executescript('''
+            CREATE TABLE IF NOT EXISTS cierres_diarios (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, 
+                fecha TEXT, 
+                ganancia_neta REAL,
+                efectivo_usd REAL,
+                efectivo_bs REAL,
+                punto_neto REAL,
+                pago_movil_transferencia REAL,
+                balance_total_usd REAL
+            );
+            CREATE TABLE IF NOT EXISTS productos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, 
+                nombre TEXT UNIQUE, 
+                categoria TEXT, 
+                precio_venta REAL, 
+                costo_insumo REAL, 
+                porcentaje_ganancia REAL DEFAULT 0,
+                aplica_iva INTEGER DEFAULT 0,
+                stock REAL
+            );
+            CREATE TABLE IF NOT EXISTS ventas_maestro (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, 
+                fecha TEXT, 
+                subtotal REAL, 
+                impuesto REAL, 
+                total REAL, 
+                metodo_pago TEXT, 
+                cliente TEXT,
+                monto_efectivo_usd REAL DEFAULT 0,
+                monto_efectivo_bs REAL DEFAULT 0,
+                monto_pago_movil REAL DEFAULT 0,
+                monto_punto REAL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS ventas_detalle (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, 
+                venta_id INTEGER, 
+                producto_id INTEGER, 
+                cantidad REAL, 
+                precio_unitario REAL,
+                unidades_stock REAL DEFAULT 1,
+                FOREIGN KEY(venta_id) REFERENCES ventas_maestro(id), 
+                FOREIGN KEY(producto_id) REFERENCES productos(id)
+            );
+            CREATE TABLE IF NOT EXISTS egresos_maestro (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, 
+                fecha TEXT, 
+                proveedor TEXT, 
+                tipo_gasto TEXT, 
+                subtotal REAL, 
+                porcentaje_impuesto REAL, 
+                monto_impuesto REAL, 
+                total REAL,
+                origen_fondo TEXT DEFAULT 'Banco Bs.',
+                monto_efectivo_usd REAL DEFAULT 0,
+                monto_efectivo_bs REAL DEFAULT 0,
+                monto_bancos_bs REAL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS egresos_detalle (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, 
+                egreso_id INTEGER, 
+                producto_id INTEGER, 
+                cantidad INTEGER, 
+                costo_unitario REAL, 
+                FOREIGN KEY(egreso_id) REFERENCES egresos_maestro(id), 
+                FOREIGN KEY(producto_id) REFERENCES productos(id)
+            );
+            CREATE TABLE IF NOT EXISTS deudas (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, 
+                cliente TEXT, 
+                monto_total REAL, 
+                saldo_pendiente REAL, 
+                fecha_origen TEXT, 
+                ultima_actualizacion TEXT,
+                detalles TEXT DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS prestamos_personales (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fecha TEXT,
+                persona TEXT,
+                monto REAL,
+                concepto TEXT,
+                estado TEXT DEFAULT 'Pendiente'
+            );
+            CREATE TABLE IF NOT EXISTS historial_inventario (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, 
+                producto_id INTEGER, 
+                producto_nombre TEXT, 
+                fecha TEXT, 
+                stock_anterior REAL, 
+                stock_nuevo REAL, 
+                motivo TEXT
+            );
+            CREATE TABLE IF NOT EXISTS movimientos_capital (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fecha TEXT,
+                tipo TEXT,
+                efectivo_usd REAL DEFAULT 0,
+                efectivo_bs REAL DEFAULT 0,
+                bancos_bs REAL DEFAULT 0,
+                concepto TEXT
+            );
+            CREATE TABLE IF NOT EXISTS categorias (id INTEGER PRIMARY KEY AUTOINCREMENT, nombre TEXT UNIQUE);
+            CREATE TABLE IF NOT EXISTS notas_generales (id INTEGER PRIMARY KEY AUTOINCREMENT, fecha TEXT, nota TEXT);
+            CREATE TABLE IF NOT EXISTS configuracion (clave TEXT PRIMARY KEY, valor TEXT);
+            CREATE INDEX IF NOT EXISTS idx_ventas_fecha ON ventas_maestro(fecha);
+            CREATE INDEX IF NOT EXISTS idx_ventas_cliente ON ventas_maestro(cliente);
+            CREATE INDEX IF NOT EXISTS idx_egresos_fecha ON egresos_maestro(fecha);
+            CREATE INDEX IF NOT EXISTS idx_detalle_venta ON ventas_detalle(venta_id);
+            CREATE INDEX IF NOT EXISTS idx_deudas_saldo ON deudas(saldo_pendiente);
+        ''')
 
-    cursor.execute("SELECT COUNT(*) FROM categorias")
-    if cursor.fetchone()[0] == 0:
-        cats_iniciales = ["Papelería", "Cigarrillos", "Heladería", "Charcutería / Quesos", "Impresiones y Diseño", "Otros"]
-        for c in cats_iniciales:
-            cursor.execute("INSERT OR IGNORE INTO categorias (nombre) VALUES (?)", (c,))
-            
-    conn.commit()
-    conn.close()
+        cursor.execute("SELECT COUNT(*) FROM configuracion WHERE clave = 'tasa_dolar'")
+        if cursor.fetchone()[0] == 0:
+            cursor.execute("INSERT INTO configuracion (clave, valor) VALUES ('tasa_dolar', '880.0')")
 
-def migracion_segura_db():
-    conn = conectar_db()
-    cursor = conn.cursor()
-    columnas_a_verificar = [
-        ("ventas_maestro", "metodo_pago", "TEXT"),
-        ("ventas_maestro", "cliente", "TEXT"),
-        ("ventas_maestro", "monto_efectivo_usd", "REAL DEFAULT 0"),
-        ("ventas_maestro", "monto_efectivo_bs", "REAL DEFAULT 0"),
-        ("ventas_maestro", "monto_pago_movil", "REAL DEFAULT 0"),
-        ("ventas_maestro", "monto_punto", "REAL DEFAULT 0"),
-        ("productos", "unidades_por_caja", "REAL DEFAULT 1"),
-        ("productos", "es_cigarrillo", "INTEGER DEFAULT 0"),
-        ("productos", "es_pesado", "INTEGER DEFAULT 0"),
-        ("productos", "porcentaje_ganancia", "REAL DEFAULT 0"),
-        ("productos", "aplica_iva", "INTEGER DEFAULT 0"),
-        ("productos", "observaciones", "TEXT DEFAULT ''"),
-        ("deudas", "detalles", "TEXT DEFAULT ''"),
-        ("ventas_detalle", "unidades_stock", "REAL DEFAULT 1"),
-        ("movimientos_capital", "efectivo_usd", "REAL DEFAULT 0"),
-        ("movimientos_capital", "efectivo_bs", "REAL DEFAULT 0"),
-        ("movimientos_capital", "bancos_bs", "REAL DEFAULT 0"),
-        ("egresos_maestro", "origen_fondo", "TEXT DEFAULT 'Banco Bs.'"),
-        ("egresos_maestro", "monto_efectivo_usd", "REAL DEFAULT 0"),
-        ("egresos_maestro", "monto_efectivo_bs", "REAL DEFAULT 0"),
-        ("egresos_maestro", "monto_bancos_bs", "REAL DEFAULT 0")
-    ]
-    for tabla, columna, tipo in columnas_a_verificar:
-        try:
-            cursor.execute(f"ALTER TABLE {tabla} ADD COLUMN {columna} {tipo}")
-        except Exception:
-            pass 
-    conn.commit()
-    conn.close()
+        cursor.execute("SELECT COUNT(*) FROM categorias")
+        if cursor.fetchone()[0] == 0:
+            cats_iniciales = ["Papelería", "Cigarrillos", "Heladería", "Charcutería / Quesos", "Impresiones y Diseño", "Otros"]
+            for c in cats_iniciales:
+                cursor.execute("INSERT OR IGNORE INTO categorias (nombre) VALUES (?)", (c,))
 
-@st.cache_data(ttl=120)
+        columnas_a_verificar = [
+            ("ventas_maestro", "metodo_pago", "TEXT"),
+            ("ventas_maestro", "cliente", "TEXT"),
+            ("ventas_maestro", "monto_efectivo_usd", "REAL DEFAULT 0"),
+            ("ventas_maestro", "monto_efectivo_bs", "REAL DEFAULT 0"),
+            ("ventas_maestro", "monto_pago_movil", "REAL DEFAULT 0"),
+            ("ventas_maestro", "monto_punto", "REAL DEFAULT 0"),
+            ("productos", "unidades_por_caja", "REAL DEFAULT 1"),
+            ("productos", "es_cigarrillo", "INTEGER DEFAULT 0"),
+            ("productos", "es_pesado", "INTEGER DEFAULT 0"),
+            ("productos", "porcentaje_ganancia", "REAL DEFAULT 0"),
+            ("productos", "aplica_iva", "INTEGER DEFAULT 0"),
+            ("productos", "observaciones", "TEXT DEFAULT ''"),
+            ("deudas", "detalles", "TEXT DEFAULT ''"),
+            ("ventas_detalle", "unidades_stock", "REAL DEFAULT 1"),
+            ("movimientos_capital", "efectivo_usd", "REAL DEFAULT 0"),
+            ("movimientos_capital", "efectivo_bs", "REAL DEFAULT 0"),
+            ("movimientos_capital", "bancos_bs", "REAL DEFAULT 0"),
+            ("egresos_maestro", "origen_fondo", "TEXT DEFAULT 'Banco Bs.'"),
+            ("egresos_maestro", "monto_efectivo_usd", "REAL DEFAULT 0"),
+            ("egresos_maestro", "monto_efectivo_bs", "REAL DEFAULT 0"),
+            ("egresos_maestro", "monto_bancos_bs", "REAL DEFAULT 0")
+        ]
+        for tabla, columna, tipo in columnas_a_verificar:
+            try:
+                cursor.execute(f"ALTER TABLE {tabla} ADD COLUMN {columna} {tipo}")
+            except Exception:
+                pass
+
+        conn.commit()
+    finally:
+        conn.close()
+    return True
+
+# --- CONSULTAS CACHEADAS PARA VELOCIDAD EN STREAMLIT CLOUD ---
+@st.cache_data(ttl=300)
 def obtener_tasa_actual():
-    with conectar_db() as conn:
+    conn = conectar_db()
+    try:
         cursor = conn.cursor()
         cursor.execute("SELECT valor FROM configuracion WHERE clave = 'tasa_dolar'")
         resultado = cursor.fetchone()
         return float(resultado[0]) if resultado else 880.0
+    finally:
+        conn.close()
 
 def guardar_tasa_actual(nueva_tasa):
-    with conectar_db() as conn:
+    conn = conectar_db()
+    try:
         cursor = conn.cursor()
         cursor.execute("INSERT OR REPLACE INTO configuracion (clave, valor) VALUES ('tasa_dolar', ?)", (str(nueva_tasa),))
         conn.commit()
+    finally:
+        conn.close()
     obtener_tasa_actual.clear()
 
-# --- OPTIMIZACIÓN: INICIALIZACIÓN ÚNICA POR SESIÓN ---
-if 'db_inicializada' not in st.session_state:
-    inicializar_db()
-    migracion_segura_db()
-    st.session_state.db_inicializada = True
+@st.cache_data(ttl=120)
+def cargar_productos():
+    return consultar_df("SELECT * FROM productos ORDER BY nombre ASC")
+
+@st.cache_data(ttl=300)
+def cargar_categorias():
+    df = consultar_df("SELECT nombre FROM categorias ORDER BY nombre ASC")
+    return df['nombre'].tolist() if not df.empty else []
+
+@st.cache_data(ttl=60)
+def cargar_deudas_activas():
+    return consultar_df("SELECT id, cliente, monto_total, saldo_pendiente, fecha_origen FROM deudas WHERE saldo_pendiente >= 0.01 ORDER BY cliente ASC")
+
+@st.cache_data(ttl=120)
+def cargar_cierres():
+    return consultar_df("SELECT fecha as 'Fecha', ganancia_neta as 'Ganancia ($)', balance_total_usd as 'Balance ($)' FROM cierres_diarios ORDER BY id DESC")
+
+preparar_base_de_datos()
 
 if 'carrito' not in st.session_state:
     st.session_state.carrito = []
 
 # =========================================================================
-# --- ENCABEZADO SUPERIOR MÓVIL (VISIBLE DIRECTAMENTE EN LA PARTE ALTA) ---
+# --- ENCABEZADO SUPERIOR MÓVIL ---
 # =========================================================================
 st.markdown("### 🏛️ Punto Yali - ERP")
 
@@ -299,8 +324,7 @@ with col_mod_m:
         "🛒 Registrar Venta (Punto de Venta)", 
         "📦 Inventario y Productos", 
         "📊 Dashboard / Cierre Caja", 
-        "📉 Egresos e Impuestos",
-        "💰 Finanzas y Capital",
+        "💰 Finanzas, Gastos y Capital",
         "👥 Control de Deudores (Fiados)",
         "🛠️ Mantenimiento de Sistema",
         "📜 Historial de Cierres"  
@@ -309,311 +333,14 @@ with col_mod_m:
 
 st.markdown("---")
 
-conn = conectar_db()
-
-# ==========================================
-# MÓDULO: MANTENIMIENTO
-# ==========================================
-if modulo == "🛠️ Mantenimiento de Sistema":
-    st.title("🛠️ Mantenimiento del Sistema")
-    st.caption("Herramientas de control administrativo y corrección de registros.")
-    
-    tab_borrado, tab_limpieza = st.tabs(["🎯 Borrado Quirúrgico", "🧹 Reseteo Total"])
-    
-    with tab_borrado:
-        st.subheader("Eliminar Registros Específicos")
-        st.write("Selecciona y elimina transacciones erróneas o deudas fantasma de forma directa.")
-        
-        col1, col2 = st.columns(2)
-        
-        with col1:
-            st.markdown("#### 1️⃣ Venta o Abono")
-            df_ventas_err = pd.read_sql_query("SELECT id, fecha, metodo_pago, total, cliente FROM ventas_maestro ORDER BY id DESC LIMIT 20", conn)
-            
-            if not df_ventas_err.empty:
-                st.dataframe(df_ventas_err, use_container_width=True, hide_index=True)
-                id_venta_del = st.selectbox("ID de la Venta/Abono a borrar:", df_ventas_err['id'].tolist())
-                
-                if st.button("🗑️ Borrar Venta Seleccionada", type="primary"):
-                    cursor = conn.cursor()
-                    cursor.execute("DELETE FROM ventas_detalle WHERE venta_id=?", (int(id_venta_del),))
-                    cursor.execute("DELETE FROM ventas_maestro WHERE id=?", (int(id_venta_del),))
-                    conn.commit()
-                    st.success(f"Venta/Abono {id_venta_del} eliminado con éxito.")
-                    st.rerun()
-            else:
-                st.info("No hay ventas registradas recientemente.")
-                
-        with col2:
-            st.markdown("#### 2️⃣ Deuda / Fiado")
-            df_deudas_err = pd.read_sql_query("SELECT id, cliente, monto_total, saldo_pendiente FROM deudas ORDER BY id DESC", conn)
-            
-            if not df_deudas_err.empty:
-                st.dataframe(df_deudas_err, use_container_width=True, hide_index=True)
-                id_deuda_del = st.selectbox("ID de la Deuda a borrar:", df_deudas_err['id'].tolist())
-                
-                if st.button("🗑️ Borrar Deuda Seleccionada", type="primary"):
-                    cursor = conn.cursor()
-                    cursor.execute("DELETE FROM deudas WHERE id=?", (int(id_deuda_del),))
-                    conn.commit()
-                    st.success(f"Deuda {id_deuda_del} eliminada del registro.")
-                    st.rerun()
-            else:
-                st.info("No hay deudas registradas actualmente.")
-
-    with tab_limpieza:
-        st.warning("⚠️ **¡Atención!** Esta sección borra todos los movimientos financieros, ventas, egresos y deudas de golpe. El inventario de productos se mantiene intacto.")
-        confirmar_limpieza = st.checkbox("Entiendo las consecuencias y deseo borrar TODOS los movimientos financieros permanentemente.")
-        
-        if st.button("🚨 BORRAR MOVIMIENTOS FINANCIEROS", disabled=not confirmar_limpieza, type="primary"):
-            cursor = conn.cursor()
-            tablas_a_limpiar = [
-                'ventas_maestro', 'ventas_detalle', 'egresos_maestro', 
-                'egresos_detalle', 'deudas', 'historial_inventario', 'notas_generales', 'cierres_diarios', 'movimientos_capital', 'prestamos_personales'
-            ]
-            for tabla in tablas_a_limpiar:
-                try:
-                    cursor.execute(f"DELETE FROM {tabla}")
-                except Exception:
-                    pass
-            conn.commit()
-            st.success("✅ Sistema limpiado por completo.")
-            st.balloons()
-
-# ==========================================
-# MÓDULO: INVENTARIO Y PRODUCTOS
-# ==========================================
-elif modulo == "📦 Inventario y Productos":
-    st.title("📦 Centro de Control de Inventario")
-    st.caption("Gestión ágil de existencias, precios y creación de artículos.")
-    
-    tab_inv, tab_nuevo, tab_cat, tab_pizarra, tab_hist = st.tabs([
-        "📋 Existencias", "➕ Nuevo", "📁 Categorías", "📝 Pizarra", "📜 Auditoría"
-    ])
-    
-    lista_cats_db = pd.read_sql_query("SELECT nombre FROM categorias", conn)['nombre'].tolist()
-    
-    with tab_inv:
-        col_f1, col_f2 = st.columns(2)
-        with col_f1:
-            cat_filtro = st.selectbox("🔍 Categoría:", ["Todas las Categorías"] + lista_cats_db)
-        with col_f2:
-            busq_texto = st.text_input("🔎 Buscar:", placeholder="Nombre del artículo...")
-        
-        query_inv = "SELECT * FROM productos WHERE 1=1"
-        params_inv = []
-        if cat_filtro != "Todas las Categorías":
-            query_inv += " AND categoria = ?"
-            params_inv.append(cat_filtro)
-        if busq_texto:
-            query_inv += " AND nombre LIKE ?"
-            params_inv.append(f"%{busq_texto}%")
-            
-        df_prod = pd.read_sql_query(query_inv, conn, params=tuple(params_inv))
-            
-        st.markdown("---")
-        
-        if not df_prod.empty:
-            ITEMS_POR_PAGINA = 10
-            total_productos = len(df_prod)
-            paginas_totales = (total_productos - 1) // ITEMS_POR_PAGINA + 1
-            
-            if paginas_totales > 1:
-                pagina_actual = st.selectbox("📄 Página:", range(1, paginas_totales + 1), format_func=lambda x: f"Página {x} de {paginas_totales}")
-            else:
-                pagina_actual = 1
-            
-            inicio = (pagina_actual - 1) * ITEMS_POR_PAGINA
-            fin = inicio + ITEMS_POR_PAGINA
-            df_pagina = df_prod.iloc[inicio:fin]
-            
-            for _, prod in df_pagina.iterrows():
-                p_id = int(prod['id'])
-                p_nombre = prod['nombre']
-                p_cat = prod['categoria']
-                p_costo = float(prod['costo_insumo'])
-                p_ganancia = float(prod.get('porcentaje_ganancia', 40.0))
-                p_iva = int(prod.get('aplica_iva', 0)) == 1
-                p_stock = float(prod['stock'])
-                p_precio = float(prod['precio_venta'])
-                p_obs = str(prod['observaciones'] or '')
-                p_es_cig = int(prod.get('es_cigarrillo', 0)) == 1
-                p_es_pesado = int(prod.get('es_pesado', 0) or 0) == 1
-                p_u_caja = float(prod.get('unidades_por_caja', 1.0))
-                
-                estado_txt = "🔴 Crítico" if p_stock <= 3 else ("🟡 Bajo" if p_stock <= 10 else "🟢 Normal")
-                unidad_lbl = "Kg" if p_es_pesado else "U"
-                precio_lbl = f"${p_precio:.2f}/Kg" if p_es_pesado else f"${p_precio:.2f}"
-                
-                with st.expander(f"📦 **{p_nombre}** | Stock: **{p_stock:.3f} {unidad_lbl}** ({estado_txt}) | **{precio_lbl}**" if p_es_pesado else f"📦 **{p_nombre}** | Stock: **{p_stock:.1f} {unidad_lbl}** ({estado_txt}) | **{precio_lbl}**"):
-                    with st.form(f"form_edit_{p_id}"):
-                        c1, c2 = st.columns(2)
-                        with c1:
-                            e_nombre = st.text_input("Nombre del Artículo", value=p_nombre, key=f"nom_{p_id}")
-                            e_cat = st.selectbox("Categoría", lista_cats_db, index=lista_cats_db.index(p_cat) if p_cat in lista_cats_db else 0, key=f"cat_{p_id}")
-                            
-                            e_costo_str = st.text_input("Costo Base ($) [Por Kg si es pesado]", value=str(p_costo), key=f"costo_{p_id}")
-                            e_ganancia_str = st.text_input("Ganancia (%)", value=str(p_ganancia), key=f"gan_{p_id}")
-                            e_iva = st.checkbox("🏛️ ¿Aplica IVA (16%)?", value=p_iva, key=f"iva_{p_id}")
-                            
-                            e_costo = parse_float(e_costo_str, p_costo)
-                            e_ganancia = parse_float(e_ganancia_str, p_ganancia)
-                            
-                            m_dec = e_ganancia / 100
-                            div = 1.0 - m_dec if m_dec < 1.0 else 0.01
-                            p_sin_i = e_costo / div if div > 0 else e_costo
-                            e_pv = p_sin_i * 1.16 if e_iva else p_sin_i
-                            st.info(f"💵 **Venta Calc:** ${e_pv:.2f}" + (" / Kg" if p_es_pesado else ""))
-                            
-                        with c2:
-                            e_stock_str = st.text_input("Stock Actual (Kg si es pesado)", value=str(p_stock), key=f"stk_{p_id}")
-                            e_motivo = st.text_input("Motivo de ajuste", placeholder="Ej: Conteo físico...", key=f"mot_{p_id}")
-                            e_es_pesado = st.checkbox("⚖️ Se vende por peso (Kg / Gramos)", value=p_es_pesado, key=f"pes_{p_id}")
-                            e_es_cig = st.checkbox("📦 Caja / Detallado", value=p_es_cig, key=f"cig_{p_id}")
-                            e_u_caja_str = st.text_input("Unidades por caja", value=str(p_u_caja), key=f"ucaj_{p_id}")
-                            
-                            e_stock = parse_float(e_stock_str, p_stock)
-                            e_u_caja = parse_float(e_u_caja_str, p_u_caja)
-                            e_obs = st.text_area("Observaciones", value=p_obs, key=f"obs_{p_id}")
-                            
-                        guardar_cambio = st.form_submit_button("💾 Guardar Cambios de este Artículo", type="primary")
-                        
-                        if guardar_cambio:
-                            cursor = conn.cursor()
-                            v_cig = 1 if (e_es_cig and not e_es_pesado) else 0
-                            v_pes = 1 if e_es_pesado else 0
-                            v_iva = 1 if e_iva else 0
-                            
-                            cursor.execute("""UPDATE productos SET 
-                                nombre=?, categoria=?, precio_venta=?, costo_insumo=?, porcentaje_ganancia=?, aplica_iva=?, stock=?, unidades_por_caja=?, es_cigarrillo=?, es_pesado=?, observaciones=? 
-                                WHERE id=?""",
-                                (e_nombre, e_cat, round(e_pv, 2), e_costo, e_ganancia, v_iva, e_stock, e_u_caja, v_cig, v_pes, e_obs, p_id))
-                            
-                            if p_stock != e_stock:
-                                cursor.execute("INSERT INTO historial_inventario (producto_id, producto_nombre, fecha, stock_anterior, stock_nuevo, motivo) VALUES (?, ?, ?, ?, ?, ?)",
-                                               (p_id, e_nombre, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), p_stock, e_stock, e_motivo if e_motivo else "Ajuste rápido"))
-                            conn.commit()
-                            st.success("✔️ Actualizado con éxito.")
-                            st.rerun()
-
-                    confirmar_del = st.checkbox(f"⚠️ Activar opción para eliminar '{p_nombre}'", key=f"chk_del_{p_id}")
-                    if confirmar_del:
-                        if st.button(f"🗑️ ELIMINAR ESTE PRODUCTO", key=f"btn_del_{p_id}", type="primary"):
-                            cursor = conn.cursor()
-                            cursor.execute("DELETE FROM productos WHERE id = ?", (p_id,))
-                            cursor.execute("DELETE FROM historial_inventario WHERE producto_id = ?", (p_id,))
-                            conn.commit()
-                            st.error("💥 Producto eliminado.")
-                            st.rerun()
-        else:
-            st.info("No se encontraron productos.")
-
-    with tab_nuevo:
-        st.subheader("➕ Registrar Nuevo Producto")
-        with st.form("form_nuevo_prod_seguro"):
-            col1, col2 = st.columns(2)
-            with col1:
-                nombre_n = st.text_input("Nombre del Artículo", placeholder="Ej: QUESO SEMIDURO")
-                categoria_n = st.selectbox("Categoría", lista_cats_db if lista_cats_db else ["Otros"], key="cat_nuevo")
-                
-                costo_str_n = st.text_input("Costo Base ($) [Por 1 Kg si es pesado]", value="0.00", key="costo_nuevo")
-                ganancia_str_n = st.text_input("Ganancia (%)", value="40.00", key="gan_nuevo")
-                iva_n = st.checkbox("🏛️ ¿Aplica IVA (16%)?", key="iva_nuevo")
-                
-                costo_n = parse_float(costo_str_n)
-                ganancia_n = parse_float(ganancia_str_n, 40.0)
-                
-                m_dec_n = ganancia_n / 100
-                div_n = 1.0 - m_dec_n if m_dec_n < 1.0 else 0.01
-                p_sin_iva_n = costo_n / div_n if div_n > 0 else costo_n
-                precio_v_n = p_sin_iva_n * 1.16 if iva_n else p_sin_iva_n
-                
-                st.info(f"💵 **Precio Venta:** ${precio_v_n:.2f}")
-
-            with col2:
-                stock_str_n = st.text_input("Stock Inicial (En Kilos si es pesado)", value="0", key="stock_nuevo")
-                obs_n = st.text_area("Observaciones", placeholder="Detalles...", key="obs_nuevo")
-                stock_n = parse_float(stock_str_n)
-                
-                st.markdown("---")
-                es_pesado_n = st.checkbox("⚖️ ¿Se vende por peso (Kg / Gramos)?", key="pesado_nuevo")
-                es_cig_n = st.checkbox("📦 ¿Se vende por caja y suelto?", key="cig_nuevo")
-                u_caja_str_n = st.text_input("Unidades en caja", value="20", key="ucaj_nuevo")
-                u_caja_n = parse_float(u_caja_str_n, 20.0)
-            
-            if st.form_submit_button("💾 Guardar Nuevo Producto", type="primary"):
-                if nombre_n:
-                    try:
-                        cursor = conn.cursor()
-                        val_pes = 1 if es_pesado_n else 0
-                        val_cig = 1 if (es_cig_n and not es_pesado_n) else 0
-                        val_iva = 1 if iva_n else 0
-                        
-                        cursor.execute("""INSERT INTO productos 
-                            (nombre, categoria, precio_venta, costo_insumo, porcentaje_ganancia, aplica_iva, stock, unidades_por_caja, es_cigarrillo, es_pesado, observaciones) 
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                            (nombre_n.strip(), categoria_n, round(precio_v_n, 2), costo_n, ganancia_n, val_iva, stock_n, u_caja_n, val_cig, val_pes, obs_n))
-                        
-                        cursor.execute("INSERT INTO historial_inventario (producto_id, producto_nombre, fecha, stock_anterior, stock_nuevo, motivo) VALUES (?, ?, ?, ?, ?, ?)",
-                                       (cursor.lastrowid, nombre_n.strip(), datetime.now().strftime("%Y-%m-%d %H:%M:%S"), 0.0, stock_n, "Ingreso Inicial"))
-                        conn.commit()
-                        st.success("✔️ Producto registrado correctamente.")
-                        st.rerun()
-                    except Exception:
-                        st.error("❌ Ya existe un producto con ese nombre.")
-                else:
-                    st.warning("⚠️ Debes asignar un nombre.")
-
-    with tab_cat:
-        with st.form("form_cat"):
-            nueva_cat = st.text_input("Nueva Categoría")
-            if st.form_submit_button("Crear"):
-                if nueva_cat:
-                    try:
-                        cursor = conn.cursor()
-                        cursor.execute("INSERT INTO categorias (nombre) VALUES (?)", (nueva_cat,))
-                        conn.commit()
-                        st.success("Categoría creada.")
-                        st.rerun()
-                    except Exception:
-                        st.error("Ya existe.")
-        st.markdown("**Categorías Activas:**")
-        for cat in lista_cats_db:
-            st.markdown(f"- 🏷️ {cat}")
-
-    with tab_pizarra:
-        nota_texto = st.text_area("Nueva nota:", placeholder="Recordatorio...")
-        if st.button("📌 Publicar Nota"):
-            if nota_texto:
-                cursor = conn.cursor()
-                cursor.execute("INSERT INTO notas_generales (fecha, nota) VALUES (?, ?)", (datetime.now().strftime("%Y-%m-%d %H:%M"), nota_texto))
-                conn.commit()
-                st.rerun()
-        
-        df_notas = pd.read_sql_query("SELECT id, fecha, nota FROM notas_generales ORDER BY id DESC", conn)
-        if not df_notas.empty:
-            for _, row in df_notas.iterrows():
-                with st.container(border=True):
-                    st.caption(f"🗓️ {row['fecha']}")
-                    st.write(row['nota'])
-                    if st.button("🗑️ Borrar", key=f"del_nota_{row['id']}"):
-                        cursor = conn.cursor()
-                        cursor.execute("DELETE FROM notas_generales WHERE id=?", (row['id'],))
-                        conn.commit()
-                        st.rerun()
-
-    with tab_hist:
-        df_hist = pd.read_sql_query("SELECT fecha as 'Fecha', producto_nombre as 'Producto', stock_anterior as 'Antes', stock_nuevo as 'Nuevo', motivo as 'Motivo' FROM historial_inventario ORDER BY id DESC", conn)
-        st.dataframe(df_hist, use_container_width=True, hide_index=True)
-
 # ==========================================
 # MÓDULO: PUNTO DE VENTA (POS)
 # ==========================================
-elif modulo == "🛒 Registrar Venta (Punto de Venta)":
+if modulo == "🛒 Registrar Venta (Punto de Venta)":
     st.title("🛒 Punto de Venta (POS)")
     st.caption("Facturación rápida y control automático de caja.")
     
-    df_prod = pd.read_sql_query("SELECT * FROM productos", conn)
+    df_prod = cargar_productos()
     
     if df_prod.empty:
         st.warning("El inventario está vacío.")
@@ -621,13 +348,12 @@ elif modulo == "🛒 Registrar Venta (Punto de Venta)":
         with st.container(border=True):
             prod_nombre = st.selectbox("Seleccionar Producto", df_prod['nombre'].tolist())
             info_p = df_prod[df_prod['nombre'] == prod_nombre].iloc[0]
-            stock_actual = float(info_p['stock'])
-            es_cigarrillo = int(info_p['es_cigarrillo'] if info_p['es_cigarrillo'] else 0)
+            stock_actual = float(info_p['stock'] or 0.0)
+            es_cigarrillo = int(info_p['es_cigarrillo'] or 0)
             es_pesado = int(info_p.get('es_pesado', 0) or 0)
-            u_caja = float(info_p['unidades_por_caja'] if info_p['unidades_por_caja'] else 1.0)
-            precio_defecto_usd = float(info_p['precio_venta'])
+            u_caja = float(info_p['unidades_por_caja'] or 1.0)
+            precio_defecto_usd = float(info_p['precio_venta'] or 0.0)
             
-            # --- LÓGICA ESPECIAL PARA PRODUCTOS POR PESO (QUESOS, ETC.) ---
             if es_pesado == 1 or prod_nombre.strip().upper() in ["QUESO SEMIDURO", "QUESO DURO"]:
                 precio_kg_bs = precio_defecto_usd * tasa_dolar
                 st.caption(f"⚖️ Stock disponible: **{stock_actual:.3f} Kg** | Precio Ref: **${precio_defecto_usd:.2f}/Kg** ({precio_kg_bs:,.2f} Bs./Kg)")
@@ -659,8 +385,6 @@ elif modulo == "🛒 Registrar Venta (Punto de Venta)":
                     })
                     st.success("¡Agregado!")
                     st.rerun()
-            
-            # --- LÓGICA NORMAL Y CIGARRILLOS ---
             else:
                 if es_cigarrillo == 1:
                     opcion_empaque = st.radio("Empaque", ["Unidad/Suelto", "Caja Cerrada"], horizontal=True)
@@ -750,8 +474,7 @@ elif modulo == "🛒 Registrar Venta (Punto de Venta)":
             st.session_state.carrito = carrito_actualizado
             
             if st.session_state.carrito:
-                df_cart_calc = pd.DataFrame(st.session_state.carrito)
-                total_usd = df_cart_calc['subtotal'].sum()
+                total_usd = sum(item['subtotal'] for item in st.session_state.carrito)
                 total_bs = total_usd * tasa_dolar
                 
                 st.markdown("---")
@@ -762,15 +485,13 @@ elif modulo == "🛒 Registrar Venta (Punto de Venta)":
                 with st.container(border=True):
                     st.subheader("💳 Cierre Financiero")
                     pago_mixto = st.checkbox("🔀 Pago fraccionado / mixto")
-                    vuelto_usd = 0.0
-                    vuelto_bs = 0.0
                     
                     if not pago_mixto:
                         metodo_pago = st.selectbox("Método de Pago", ["Efectivo (Divisa/USD)", "Efectivo (Bolívares)", "Pago Móvil / Transferencia", "Punto de Venta (Tarjeta)", "Fiado (Crédito)", "Consumo Interno"])
                         
                         if metodo_pago == "Fiado (Crédito)":
-                            df_deudores_activos = pd.read_sql_query("SELECT DISTINCT cliente FROM deudas WHERE saldo_pendiente >= 0.01", conn)
-                            lista_deudores_activos = df_deudores_activos['cliente'].tolist() if not df_deudores_activos.empty else []
+                            df_deudores_activos = cargar_deudas_activas()
+                            lista_deudores_activos = df_deudores_activos['cliente'].unique().tolist() if not df_deudores_activos.empty else []
                             
                             opciones_deudor = ["-- Seleccionar deudor --", "➕ Registrar Nuevo Deudor"] + lista_deudores_activos
                             sel_deudor_pos = st.selectbox("Seleccionar Deudor", opciones_deudor)
@@ -848,285 +569,293 @@ elif modulo == "🛒 Registrar Venta (Punto de Venta)":
                         st.rerun()
                         
                     if st.button("✅ Registrar Venta", type="primary", disabled=bloquear_registro):
-                        cursor = conn.cursor()
-                        ahora_exacto = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        
-                        cursor.execute("""INSERT INTO ventas_maestro 
-                            (fecha, subtotal, impuesto, total, metodo_pago, cliente, monto_efectivo_usd, monto_efectivo_bs, monto_pago_movil, monto_punto) 
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                            (ahora_exacto, total_usd, 0.0, monto_ingreso_caja, metodo_final_str, cliente_name, m_ef_usd, m_ef_bs, m_pm, m_ptv))
-                        venta_id = cursor.lastrowid
-                        
-                        detalles_compra = ", ".join([
-                            f"{item['nombre']}" if item.get('es_pesado') else f"{item['cantidad_pantalla']}x {item['nombre']}" 
-                            for item in st.session_state.carrito
-                        ])
-                        
-                        for item in st.session_state.carrito:
-                            cursor.execute("INSERT INTO ventas_detalle (venta_id, producto_id, cantidad, precio_unitario, unidades_stock) VALUES (?, ?, ?, ?, ?)",
-                                           (venta_id, item['id'], item['cantidad_pantalla'], item['precio_u'], item['unidades_stock']))
-                            cursor.execute("UPDATE productos SET stock = stock - ? WHERE id = ?", (item['unidades_stock'], item['id']))
+                        conn = conectar_db()
+                        try:
+                            cursor = conn.cursor()
+                            ahora_exacto = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                             
-                        if not pago_mixto and metodo_pago == "Fiado (Crédito)":
-                            cursor.execute("SELECT id, detalles FROM deudas WHERE cliente = ? AND saldo_pendiente >= 0.01", (cliente_name,))
-                            deuda_existente = cursor.fetchone()
+                            cursor.execute("""INSERT INTO ventas_maestro 
+                                (fecha, subtotal, impuesto, total, metodo_pago, cliente, monto_efectivo_usd, monto_efectivo_bs, monto_pago_movil, monto_punto) 
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                (ahora_exacto, total_usd, 0.0, monto_ingreso_caja, metodo_final_str, cliente_name, m_ef_usd, m_ef_bs, m_pm, m_ptv))
+                            venta_id = cursor.lastrowid
                             
-                            if deuda_existente:
-                                nuevos_detalles = f"{deuda_existente[1]} | + {detalles_compra}" if deuda_existente[1] else detalles_compra
-                                cursor.execute("UPDATE deudas SET monto_total = monto_total + ?, saldo_pendiente = saldo_pendiente + ?, ultima_actualizacion = ?, detalles = ? WHERE id = ?",
-                                               (total_usd, total_usd, ahora_exacto, nuevos_detalles, int(deuda_existente[0])))
-                            else:
-                                cursor.execute("INSERT INTO deudas (cliente, monto_total, saldo_pendiente, fecha_origen, ultima_actualizacion, detalles) VALUES (?, ?, ?, ?, ?, ?)",
-                                               (cliente_name, total_usd, total_usd, ahora_exacto, ahora_exacto, detalles_compra))
+                            detalles_compra = ", ".join([
+                                f"{item['nombre']}" if item.get('es_pesado') else f"{item['cantidad_pantalla']}x {item['nombre']}" 
+                                for item in st.session_state.carrito
+                            ])
                             
-                        conn.commit()
+                            detalles_rows = [(venta_id, item['id'], item['cantidad_pantalla'], item['precio_u'], item['unidades_stock']) for item in st.session_state.carrito]
+                            stock_rows = [(item['unidades_stock'], item['id']) for item in st.session_state.carrito]
+                            cursor.executemany("INSERT INTO ventas_detalle (venta_id, producto_id, cantidad, precio_unitario, unidades_stock) VALUES (?, ?, ?, ?, ?)", detalles_rows)
+                            cursor.executemany("UPDATE productos SET stock = stock - ? WHERE id = ?", stock_rows)
+                                
+                            if not pago_mixto and metodo_pago == "Fiado (Crédito)":
+                                cursor.execute("SELECT id, detalles FROM deudas WHERE cliente = ? AND saldo_pendiente >= 0.01", (cliente_name,))
+                                deuda_existente = cursor.fetchone()
+                                
+                                if deuda_existente:
+                                    nuevos_detalles = f"{deuda_existente[1]} | + {detalles_compra}" if deuda_existente[1] else detalles_compra
+                                    cursor.execute("UPDATE deudas SET monto_total = monto_total + ?, saldo_pendiente = saldo_pendiente + ?, ultima_actualizacion = ?, detalles = ? WHERE id = ?",
+                                                   (total_usd, total_usd, ahora_exacto, nuevos_detalles, int(deuda_existente[0])))
+                                else:
+                                    cursor.execute("INSERT INTO deudas (cliente, monto_total, saldo_pendiente, fecha_origen, ultima_actualizacion, detalles) VALUES (?, ?, ?, ?, ?, ?)",
+                                                   (cliente_name, total_usd, total_usd, ahora_exacto, ahora_exacto, detalles_compra))
+                                
+                            conn.commit()
+                        finally:
+                            conn.close()
                         st.session_state.carrito = []
+                        limpiar_caches()
                         st.success("🎉 ¡Venta procesada con éxito!")
                         st.rerun()
 
 # ==========================================
-# MÓDULO: EGRESOS E IMPUESTOS
+# MÓDULO: INVENTARIO Y PRODUCTOS
 # ==========================================
-elif modulo == "📉 Egresos e Impuestos":
-    st.title("📉 Libro de Egresos e Impuestos")
-    st.caption("Control de gastos operativos y tributos.")
+elif modulo == "📦 Inventario y Productos":
+    st.title("📦 Centro de Control de Inventario")
+    st.caption("Gestión ágil de existencias, precios y creación de artículos.")
     
-    t1, t2 = st.tabs(["💸 Registrar Egreso", "🏛️ Impuestos"])
+    tab_inv, tab_nuevo, tab_cat, tab_pizarra, tab_hist = st.tabs([
+        "📋 Existencias", "➕ Nuevo", "📁 Categorías", "📝 Pizarra", "📜 Auditoría"
+    ])
     
-    with t1:
-        with st.form("form_egresos"):
-            tipo = st.selectbox("Tipo de Gasto", ["Compra de Mercancía/Insumos", "Pago de Salarios", "Servicios Públicos", "Seguro de Punto de Venta", "Impuestos Alcaldía"])
-            desc = st.text_input("Detalle / Proveedor")
-            moneda_egreso = st.selectbox("Moneda", ["Dólares ($)", "Bolívares (Bs.)"])
-            monto_eg = st.number_input("Monto", min_value=0.0, format="%.2f")
-            origen_egreso = st.selectbox("Origen del dinero", ["Efectivo USD", "Efectivo Bs.", "Banco / Cuenta Bs."])
+    lista_cats_db = cargar_categorias()
+    df_prod_all = cargar_productos()
+    
+    with tab_inv:
+        col_f1, col_f2 = st.columns(2)
+        with col_f1:
+            cat_filtro = st.selectbox("🔍 Categoría:", ["Todas las Categorías"] + lista_cats_db)
+        with col_f2:
+            busq_texto = st.text_input("🔎 Buscar:", placeholder="Nombre del artículo...")
+        
+        df_prod = df_prod_all.copy()
+        if not df_prod.empty:
+            if cat_filtro != "Todas las Categorías":
+                df_prod = df_prod[df_prod['categoria'] == cat_filtro]
+            if busq_texto:
+                df_prod = df_prod[df_prod['nombre'].str.contains(busq_texto, case=False, na=False)]
             
-            if st.form_submit_button("Registrar Egreso", type="primary"):
-                if monto_eg <= 0:
-                    st.error("❌ Monto inválido.")
-                else:
-                    if moneda_egreso == "Dólares ($)":
-                        m_usd = monto_eg
-                        m_bs = monto_eg * tasa_dolar
-                        total_ref_usd = monto_eg
-                    else:
-                        m_bs = monto_eg
-                        m_usd = monto_eg / tasa_dolar if tasa_dolar > 0 else 0
-                        total_ref_usd = m_usd
-                        
-                    ef_usd_reg = m_usd if origen_egreso == "Efectivo USD" else 0.0
-                    ef_bs_reg = m_bs if origen_egreso == "Efectivo Bs." else 0.0
-                    bancos_reg = m_bs if origen_egreso == "Banco / Cuenta Bs." else 0.0
-                    
-                    cursor = conn.cursor()
-                    cursor.execute("""INSERT INTO egresos_maestro 
-                        (fecha, proveedor, tipo_gasto, subtotal, porcentaje_impuesto, monto_impuesto, total, origen_fondo, monto_efectivo_usd, monto_efectivo_bs, monto_bancos_bs) 
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), desc, tipo, total_ref_usd, 0.0, 0.0, total_ref_usd, origen_egreso, ef_usd_reg, ef_bs_reg, bancos_reg))
-                    conn.commit()
-                    st.success("✔️ Egreso guardado con éxito.")
-                    st.rerun()
+        st.markdown("---")
+        
+        if not df_prod.empty:
+            ITEMS_POR_PAGINA = 10
+            total_productos = len(df_prod)
+            paginas_totales = (total_productos - 1) // ITEMS_POR_PAGINA + 1
+            
+            if paginas_totales > 1:
+                pagina_actual = st.selectbox("📄 Página:", range(1, paginas_totales + 1), format_func=lambda x: f"Página {x} de {paginas_totales}")
+            else:
+                pagina_actual = 1
+            
+            inicio = (pagina_actual - 1) * ITEMS_POR_PAGINA
+            df_pagina = df_prod.iloc[inicio:inicio + ITEMS_POR_PAGINA]
+            
+            for _, prod in df_pagina.iterrows():
+                p_id = int(prod['id'])
+                p_nombre = prod['nombre']
+                p_cat = prod['categoria']
+                p_costo = float(prod['costo_insumo'] or 0.0)
+                p_ganancia = float(prod.get('porcentaje_ganancia', 40.0) or 0.0)
+                p_iva = int(prod.get('aplica_iva', 0) or 0) == 1
+                p_stock = float(prod['stock'] or 0.0)
+                p_precio = float(prod['precio_venta'] or 0.0)
+                p_obs = str(prod['observaciones'] or '')
+                p_es_cig = int(prod.get('es_cigarrillo', 0) or 0) == 1
+                p_es_pesado = int(prod.get('es_pesado', 0) or 0) == 1
+                p_u_caja = float(prod.get('unidades_por_caja', 1.0) or 1.0)
                 
-    with t2:
-        st.subheader("Cálculo de Alcaldía")
-        dias_historia = st.number_input("Días hacia atrás", min_value=1, value=7)
-        fecha_corte = (datetime.now() - pd.Timedelta(days=dias_historia)).strftime("%Y-%m-%d")
-        
-        df_ventas_periodo = pd.read_sql_query(
-            "SELECT SUM(total) as t FROM ventas_maestro WHERE fecha >= ? AND metodo_pago NOT IN ('Consumo Interno', 'Fiado (Crédito)')", 
-            conn, params=(fecha_corte,)
-        )
-        ventas_totales_periodo = df_ventas_periodo.iloc[0]['t'] if not df_ventas_periodo.empty and pd.notna(df_ventas_periodo.iloc[0]['t']) else 0.0
-        
-        df_costos_periodo = pd.read_sql_query("""
-            SELECT SUM(COALESCE(vd.unidades_stock, vd.cantidad) * (CASE WHEN p.es_cigarrillo = 1 AND p.unidades_por_caja > 0 THEN p.costo_insumo / p.unidades_por_caja ELSE p.costo_insumo END)) as costo_t
-            FROM ventas_detalle vd
-            JOIN productos p ON vd.producto_id = p.id
-            JOIN ventas_maestro vm ON vd.venta_id = vm.id
-            WHERE vm.fecha >= ? AND vm.metodo_pago NOT IN ('Consumo Interno', 'Fiado (Crédito)')
-        """, conn, params=(fecha_corte,))
-        costos_totales_periodo = df_costos_periodo.iloc[0]['costo_t'] if not df_costos_periodo.empty and pd.notna(df_costos_periodo.iloc[0]['costo_t']) else 0.0
-        
-        ganancia_neta_acumulada = ventas_totales_periodo - costos_totales_periodo
-        porcentaje_alcaldia = st.slider("Impuesto Municipal (%)", min_value=1.0, max_value=5.0, value=2.0, step=0.5)
-        
-        if ganancia_neta_acumulada > 0:
-            impuesto_a_pagar = ganancia_neta_acumulada * (porcentaje_alcaldia / 100)
-            st.success(f"**Ganancia Neta:** ${ganancia_neta_acumulada:.2f} | **A Pagar:** ${impuesto_a_pagar:.2f}")
+                estado_txt = "🔴 Crítico" if p_stock <= 3 else ("🟡 Bajo" if p_stock <= 10 else "🟢 Normal")
+                unidad_lbl = "Kg" if p_es_pesado else "U"
+                precio_lbl = f"${p_precio:.2f}/Kg" if p_es_pesado else f"${p_precio:.2f}"
+                header_exp = f"📦 **{p_nombre}** | Stock: **{p_stock:.3f} {unidad_lbl}** ({estado_txt}) | **{precio_lbl}**" if p_es_pesado else f"📦 **{p_nombre}** | Stock: **{p_stock:.1f} {unidad_lbl}** ({estado_txt}) | **{precio_lbl}**"
+                
+                with st.expander(header_exp):
+                    with st.form(f"form_edit_{p_id}"):
+                        c1, c2 = st.columns(2)
+                        with c1:
+                            e_nombre = st.text_input("Nombre del Artículo", value=p_nombre, key=f"nom_{p_id}")
+                            e_cat = st.selectbox("Categoría", lista_cats_db, index=lista_cats_db.index(p_cat) if p_cat in lista_cats_db else 0, key=f"cat_{p_id}")
+                            e_costo_str = st.text_input("Costo Base ($) [Por Kg si es pesado]", value=str(p_costo), key=f"costo_{p_id}")
+                            e_ganancia_str = st.text_input("Ganancia (%)", value=str(p_ganancia), key=f"gan_{p_id}")
+                            e_iva = st.checkbox("🏛️ ¿Aplica IVA (16%)?", value=p_iva, key=f"iva_{p_id}")
+                            
+                            e_costo = parse_float(e_costo_str, p_costo)
+                            e_ganancia = parse_float(e_ganancia_str, p_ganancia)
+                            
+                            m_dec = e_ganancia / 100
+                            div = 1.0 - m_dec if m_dec < 1.0 else 0.01
+                            p_sin_i = e_costo / div if div > 0 else e_costo
+                            e_pv = p_sin_i * 1.16 if e_iva else p_sin_i
+                            st.info(f"💵 **Venta Calc:** ${e_pv:.2f}" + (" / Kg" if p_es_pesado else ""))
+                            
+                        with c2:
+                            e_stock_str = st.text_input("Stock Actual (Kg si es pesado)", value=str(p_stock), key=f"stk_{p_id}")
+                            e_motivo = st.text_input("Motivo de ajuste", placeholder="Ej: Conteo físico...", key=f"mot_{p_id}")
+                            e_es_pesado = st.checkbox("⚖️ Se vende por peso (Kg / Gramos)", value=p_es_pesado, key=f"pes_{p_id}")
+                            e_es_cig = st.checkbox("📦 Caja / Detallado", value=p_es_cig, key=f"cig_{p_id}")
+                            e_u_caja_str = st.text_input("Unidades por caja", value=str(p_u_caja), key=f"ucaj_{p_id}")
+                            
+                            e_stock = parse_float(e_stock_str, p_stock)
+                            e_u_caja = parse_float(e_u_caja_str, p_u_caja)
+                            e_obs = st.text_area("Observaciones", value=p_obs, key=f"obs_{p_id}")
+                            
+                        if st.form_submit_button("💾 Guardar Cambios de este Artículo", type="primary"):
+                            conn = conectar_db()
+                            try:
+                                cursor = conn.cursor()
+                                v_cig = 1 if (e_es_cig and not e_es_pesado) else 0
+                                v_pes = 1 if e_es_pesado else 0
+                                v_iva = 1 if e_iva else 0
+                                
+                                cursor.execute("""UPDATE productos SET 
+                                    nombre=?, categoria=?, precio_venta=?, costo_insumo=?, porcentaje_ganancia=?, aplica_iva=?, stock=?, unidades_por_caja=?, es_cigarrillo=?, es_pesado=?, observaciones=? 
+                                    WHERE id=?""",
+                                    (e_nombre, e_cat, round(e_pv, 2), e_costo, e_ganancia, v_iva, e_stock, e_u_caja, v_cig, v_pes, e_obs, p_id))
+                                
+                                if p_stock != e_stock:
+                                    cursor.execute("INSERT INTO historial_inventario (producto_id, producto_nombre, fecha, stock_anterior, stock_nuevo, motivo) VALUES (?, ?, ?, ?, ?, ?)",
+                                                   (p_id, e_nombre, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), p_stock, e_stock, e_motivo if e_motivo else "Ajuste rápido"))
+                                conn.commit()
+                            finally:
+                                conn.close()
+                            limpiar_caches()
+                            st.success("✔️ Actualizado con éxito.")
+                            st.rerun()
+
+                    confirmar_del = st.checkbox(f"⚠️ Activar opción para eliminar '{p_nombre}'", key=f"chk_del_{p_id}")
+                    if confirmar_del:
+                        if st.button("🗑️ ELIMINAR ESTE PRODUCTO", key=f"btn_del_{p_id}", type="primary"):
+                            conn = conectar_db()
+                            try:
+                                cursor = conn.cursor()
+                                cursor.execute("DELETE FROM productos WHERE id = ?", (p_id,))
+                                cursor.execute("DELETE FROM historial_inventario WHERE producto_id = ?", (p_id,))
+                                conn.commit()
+                            finally:
+                                conn.close()
+                            limpiar_caches()
+                            st.error("💥 Producto eliminado.")
+                            st.rerun()
         else:
-            impuesto_a_pagar = 0.0
-            st.warning("Sin ganancias gravables.")
+            st.info("No se encontraron productos.")
+
+    with tab_nuevo:
+        st.subheader("➕ Registrar Nuevo Producto")
+        with st.form("form_nuevo_prod_seguro"):
+            col1, col2 = st.columns(2)
+            with col1:
+                nombre_n = st.text_input("Nombre del Artículo", placeholder="Ej: QUESO SEMIDURO")
+                categoria_n = st.selectbox("Categoría", lista_cats_db if lista_cats_db else ["Otros"], key="cat_nuevo")
+                costo_str_n = st.text_input("Costo Base ($) [Por 1 Kg si es pesado]", value="0.00", key="costo_nuevo")
+                ganancia_str_n = st.text_input("Ganancia (%)", value="40.00", key="gan_nuevo")
+                iva_n = st.checkbox("🏛️ ¿Aplica IVA (16%)?", key="iva_nuevo")
+                
+                costo_n = parse_float(costo_str_n)
+                ganancia_n = parse_float(ganancia_str_n, 40.0)
+                
+                m_dec_n = ganancia_n / 100
+                div_n = 1.0 - m_dec_n if m_dec_n < 1.0 else 0.01
+                p_sin_iva_n = costo_n / div_n if div_n > 0 else costo_n
+                precio_v_n = p_sin_iva_n * 1.16 if iva_n else p_sin_iva_n
+                st.info(f"💵 **Precio Venta:** ${precio_v_n:.2f}")
+
+            with col2:
+                stock_str_n = st.text_input("Stock Inicial (En Kilos si es pesado)", value="0", key="stock_nuevo")
+                obs_n = st.text_area("Observaciones", placeholder="Detalles...", key="obs_nuevo")
+                stock_n = parse_float(stock_str_n)
+                
+                st.markdown("---")
+                es_pesado_n = st.checkbox("⚖️ ¿Se vende por peso (Kg / Gramos)?", key="pesado_nuevo")
+                es_cig_n = st.checkbox("📦 ¿Se vende por caja y suelto?", key="cig_nuevo")
+                u_caja_str_n = st.text_input("Unidades en caja", value="20", key="ucaj_nuevo")
+                u_caja_n = parse_float(u_caja_str_n, 20.0)
             
-        if st.button("🏛️ Pagar Alcaldía", disabled=(impuesto_a_pagar<=0), type="primary"):
-            cursor = conn.cursor()
-            cursor.execute("""INSERT INTO egresos_maestro 
-                (fecha, proveedor, tipo_gasto, subtotal, porcentaje_impuesto, monto_impuesto, total, origen_fondo, monto_efectivo_usd, monto_efectivo_bs, monto_bancos_bs) 
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "Alcaldía", "Impuestos Alcaldía", impuesto_a_pagar, 0.0, 0.0, impuesto_a_pagar, "Banco Bs.", 0.0, 0.0, impuesto_a_pagar * tasa_dolar))
-            conn.commit()
-            st.rerun()
-
-# ==========================================
-# MÓDULO: FINANZAS Y CAPITAL
-# ==========================================
-elif modulo == "💰 Finanzas y Capital":
-    st.title("💰 Módulo de Finanzas y Capital")
-    st.caption("Tesorería unificada.")
-    
-    PIN_SECRETO = "1234"
-    password_input = st.text_input("🔒 Contraseña de seguridad:", type="password")
-    
-    if password_input != PIN_SECRETO:
-        if password_input != "":
-            st.error("❌ Contraseña incorrecta.")
-        st.stop()
-    
-    st.success("🔓 Acceso autorizado.")
-    st.markdown("---")
-    
-    df_movs = pd.read_sql_query("SELECT tipo, efectivo_usd, efectivo_bs, bancos_bs FROM movimientos_capital", conn)
-    ef_usd_mov = ef_bs_mov = bancos_bs_mov = 0.0
-    
-    if not df_movs.empty:
-        for _, row in df_movs.iterrows():
-            f_usd = float(row['efectivo_usd'])
-            f_ef_bs = float(row['efectivo_bs'])
-            f_bancos = float(row['bancos_bs'])
-            if row['tipo'] == 'Inyección de Capital':
-                ef_usd_mov += f_usd
-                ef_bs_mov += f_ef_bs
-                bancos_bs_mov += f_bancos
-            else:
-                ef_usd_mov -= f_usd
-                ef_bs_mov -= f_ef_bs
-                bancos_bs_mov -= f_bancos
-
-    df_ventas = pd.read_sql_query("SELECT monto_efectivo_usd, monto_efectivo_bs, monto_pago_movil, monto_punto FROM ventas_maestro WHERE metodo_pago != 'Consumo Interno'", conn)
-    ef_usd_ventas = df_ventas['monto_efectivo_usd'].sum() if not df_ventas.empty else 0.0
-    ef_bs_ventas = df_ventas['monto_efectivo_bs'].sum() if not df_ventas.empty else 0.0
-    bancos_bs_ventas = (df_ventas['monto_pago_movil'] + df_ventas['monto_punto']).sum() if not df_ventas.empty else 0.0
-
-    df_egresos = pd.read_sql_query("SELECT monto_efectivo_usd, monto_efectivo_bs, monto_bancos_bs FROM egresos_maestro", conn)
-    ef_usd_egresos = df_egresos['monto_efectivo_usd'].sum() if not df_egresos.empty else 0.0
-    ef_bs_egresos = df_egresos['monto_efectivo_bs'].sum() if not df_egresos.empty else 0.0
-    bancos_bs_egresos = df_egresos['monto_bancos_bs'].sum() if not df_egresos.empty else 0.0
-
-    acum_ef_usd = ef_usd_mov + ef_usd_ventas - ef_usd_egresos
-    acum_ef_bs = ef_bs_mov + ef_bs_ventas - ef_bs_egresos
-    acum_bancos_bs = bancos_bs_mov + bancos_bs_ventas - bancos_bs_egresos
-                
-    st.markdown("### 🏛️ Saldos Reales")
-    col_s1, col_s2, col_s3 = st.columns(3)
-    col_s1.metric("💵 Ef. USD", f"${acum_ef_usd:,.2f}")
-    col_s2.metric("💵 Ef. Bs", f"{acum_ef_bs:,.2f} Bs.")
-    col_s3.metric("🏦 Bancos", f"{acum_bancos_bs:,.2f} Bs.")
-    
-    st.markdown("---")
-    with st.form("form_mov_capital_separado"):
-        tipo_mov = st.selectbox("Operación", ["Inyección de Capital", "Retiro de Capital"])
-        m_ef_usd = st.number_input("Efectivo USD ($)", min_value=0.0, value=0.0)
-        m_ef_bs = st.number_input("Efectivo Bs.", min_value=0.0, value=0.0)
-        m_bancos_bs = st.number_input("Banco (Bs.)", min_value=0.0, value=0.0)
-        concepto_mov = st.text_input("Concepto", placeholder="Descripción...")
-        
-        if st.form_submit_button("💾 Guardar Movimiento", type="primary"):
-            if m_ef_usd <= 0 and m_ef_bs <= 0 and m_bancos_bs <= 0:
-                st.error("❌ Ingresa un monto válido.")
-            else:
-                cursor = conn.cursor()
-                cursor.execute("""INSERT INTO movimientos_capital 
-                    (fecha, tipo, efectivo_usd, efectivo_bs, bancos_bs, concepto) 
-                    VALUES (?, ?, ?, ?, ?, ?)""",
-                    (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), tipo_mov, m_ef_usd, m_ef_bs, m_bancos_bs, concepto_mov if concepto_mov else tipo_mov))
-                conn.commit()
-                st.success("✔️ Movimiento registrado.")
-                st.rerun()
-
-# ==========================================
-# MÓDULO: DEUDORES (FIADOS CON TABLA DETALLADA Y FILTRO DE FECHA)
-# ==========================================
-elif modulo == "👥 Control de Deudores (Fiados)":
-    st.title("👥 Cuentas por Cobrar (Fiados)")
-    st.caption("Desglose individual por deudor y abonos.")
-    
-    df_deudas = pd.read_sql_query("SELECT id, cliente, saldo_pendiente, fecha_origen FROM deudas WHERE saldo_pendiente >= 0.01", conn)
-    
-    if not df_deudas.empty:
-        for _, row in df_deudas.iterrows():
-            d_id = int(row['id'])
-            cliente_actual = row['cliente']
-            saldo_usd = float(row['saldo_pendiente'])
-            saldo_bs = saldo_usd * tasa_dolar
-            fecha_origen = row['fecha_origen']
-            
-            with st.expander(f"👤 **{cliente_actual}** — Deuda: **${saldo_usd:.2f}** *({saldo_bs:,.2f} Bs.)*"):
-                query_articulos = """
-                    SELECT p.nombre, p.es_pesado, vd.cantidad, vd.precio_unitario, vm.fecha
-                    FROM ventas_detalle vd
-                    JOIN productos p ON vd.producto_id = p.id
-                    JOIN ventas_maestro vm ON vd.venta_id = vm.id
-                    WHERE vm.cliente = ? 
-                      AND vm.metodo_pago = 'Fiado (Crédito)'
-                      AND vm.fecha >= ?
-                    ORDER BY vm.fecha DESC
-                """
-                df_articulos = pd.read_sql_query(query_articulos, conn, params=(cliente_actual, fecha_origen))
-                
-                if not df_articulos.empty:
-                    items_formateados = []
-                    for _, art in df_articulos.iterrows():
-                        p_u_usd = float(art['precio_unitario'])
-                        p_u_bs = p_u_usd * tasa_dolar
-                        cant = float(art['cantidad'])
-                        sub_usd = cant * p_u_usd
-                        sub_bs = sub_usd * tasa_dolar
-                        es_pes = int(art.get('es_pesado', 0) or 0) == 1
-                        cant_str = f"{cant:.3f} Kg" if es_pes else f"{int(cant)}"
-                        items_formateados.append({
-                            "Fecha": art['fecha'],
-                            "Artículo": art['nombre'],
-                            "Cant.": cant_str,
-                            "Precio Unit. ($)": f"${p_u_usd:.2f}",
-                            "Precio Unit. (Bs.)": f"{p_u_bs:,.2f} Bs.",
-                            "Subtotal ($)": f"${sub_usd:.2f}",
-                            "Subtotal (Bs.)": f"{sub_bs:,.2f} Bs."
-                        })
-                    st.dataframe(pd.DataFrame(items_formateados), use_container_width=True, hide_index=True)
-                else:
-                    st.info("Sin artículos detallados para esta cuenta.")
-
-                monto_abono = st.number_input("Monto a abonar ($)", min_value=0.01, max_value=saldo_usd, value=saldo_usd, key=f"abono_{d_id}")
-                metodo_pago_abono = st.selectbox("Método de Abono", ["Efectivo (Divisa/USD)", "Efectivo (Bolívares)", "Pago Móvil / Transferencia", "Punto de Venta (Tarjeta)"], key=f"metodo_abono_{d_id}")
-                
-                if st.button("✅ Procesar Abono", key=f"btn_abono_{d_id}", type="primary"):
-                    cursor = conn.cursor()
-                    nuevo_bal = round(saldo_usd - monto_abono, 2)
-                    ahora_exacto = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    
-                    if nuevo_bal < 0.01:
-                        cursor.execute("DELETE FROM deudas WHERE id = ?", (d_id,))
-                    else:
-                        cursor.execute("UPDATE deudas SET saldo_pendiente = ?, ultima_actualizacion = ? WHERE id = ?", (nuevo_bal, ahora_exacto, d_id))
-                    
-                    m_ef_usd = monto_abono if metodo_pago_abono == "Efectivo (Divisa/USD)" else 0.0
-                    m_ef_bs = (monto_abono * tasa_dolar) if metodo_pago_abono == "Efectivo (Bolívares)" else 0.0
-                    m_pm = (monto_abono * tasa_dolar) if metodo_pago_abono == "Pago Móvil / Transferencia" else 0.0
-                    m_ptv = (monto_abono * tasa_dolar * 0.98) if metodo_pago_abono == "Punto de Venta (Tarjeta)" else 0.0
-                    monto_ingreso_caja = monto_abono if metodo_pago_abono != "Punto de Venta (Tarjeta)" else monto_abono * 0.98
+            if st.form_submit_button("💾 Guardar Nuevo Producto", type="primary"):
+                if nombre_n:
+                    conn = conectar_db()
+                    try:
+                        cursor = conn.cursor()
+                        val_pes = 1 if es_pesado_n else 0
+                        val_cig = 1 if (es_cig_n and not es_pesado_n) else 0
+                        val_iva = 1 if iva_n else 0
                         
-                    cursor.execute("""INSERT INTO ventas_maestro 
-                        (fecha, subtotal, impuesto, total, metodo_pago, cliente, monto_efectivo_usd, monto_efectivo_bs, monto_pago_movil, monto_punto) 
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (ahora_exacto, monto_abono, 0.0, monto_ingreso_caja, f"Abono - {metodo_pago_abono}", f"Abono Deuda - {cliente_actual}", m_ef_usd, m_ef_bs, m_pm, m_ptv))
-                    
+                        cursor.execute("""INSERT INTO productos 
+                            (nombre, categoria, precio_venta, costo_insumo, porcentaje_ganancia, aplica_iva, stock, unidades_por_caja, es_cigarrillo, es_pesado, observaciones) 
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (nombre_n.strip(), categoria_n, round(precio_v_n, 2), costo_n, ganancia_n, val_iva, stock_n, u_caja_n, val_cig, val_pes, obs_n))
+                        
+                        cursor.execute("INSERT INTO historial_inventario (producto_id, producto_nombre, fecha, stock_anterior, stock_nuevo, motivo) VALUES (?, ?, ?, ?, ?, ?)",
+                                       (cursor.lastrowid, nombre_n.strip(), datetime.now().strftime("%Y-%m-%d %H:%M:%S"), 0.0, stock_n, "Ingreso Inicial"))
+                        conn.commit()
+                        limpiar_caches()
+                        st.success("✔️ Producto registrado correctamente.")
+                        st.rerun()
+                    except Exception:
+                        st.error("❌ Ya existe un producto con ese nombre.")
+                    finally:
+                        conn.close()
+                else:
+                    st.warning("⚠️ Debes asignar un nombre.")
+
+    with tab_cat:
+        with st.form("form_cat"):
+            nueva_cat = st.text_input("Nueva Categoría")
+            if st.form_submit_button("Crear"):
+                if nueva_cat:
+                    conn = conectar_db()
+                    try:
+                        cursor = conn.cursor()
+                        cursor.execute("INSERT INTO categorias (nombre) VALUES (?)", (nueva_cat.strip(),))
+                        conn.commit()
+                        cargar_categorias.clear()
+                        st.success("Categoría creada.")
+                        st.rerun()
+                    except Exception:
+                        st.error("Ya existe.")
+                    finally:
+                        conn.close()
+        st.markdown("**Categorías Activas:**")
+        for cat in lista_cats_db:
+            st.markdown(f"- 🏷️ {cat}")
+
+    with tab_pizarra:
+        nota_texto = st.text_area("Nueva nota:", placeholder="Recordatorio...")
+        if st.button("📌 Publicar Nota"):
+            if nota_texto:
+                conn = conectar_db()
+                try:
+                    cursor = conn.cursor()
+                    cursor.execute("INSERT INTO notas_generales (fecha, nota) VALUES (?, ?)", (datetime.now().strftime("%Y-%m-%d %H:%M"), nota_texto))
                     conn.commit()
-                    st.success("✅ Abono procesado con éxito.")
-                    st.rerun()
-    else:
-        st.success("🎉 ¡Todos los clientes están al día!")
+                finally:
+                    conn.close()
+                st.rerun()
+        
+        df_notas = consultar_df("SELECT id, fecha, nota FROM notas_generales ORDER BY id DESC")
+        if not df_notas.empty:
+            for _, row in df_notas.iterrows():
+                with st.container(border=True):
+                    st.caption(f"🗓️ {row['fecha']}")
+                    st.write(row['nota'])
+                    if st.button("🗑️ Borrar", key=f"del_nota_{row['id']}"):
+                        conn = conectar_db()
+                        try:
+                            cursor = conn.cursor()
+                            cursor.execute("DELETE FROM notas_generales WHERE id=?", (int(row['id']),))
+                            conn.commit()
+                        finally:
+                            conn.close()
+                        st.rerun()
+
+    with tab_hist:
+        df_hist = consultar_df("SELECT fecha as 'Fecha', producto_nombre as 'Producto', stock_anterior as 'Antes', stock_nuevo as 'Nuevo', motivo as 'Motivo' FROM historial_inventario ORDER BY id DESC LIMIT 100")
+        st.dataframe(df_hist, use_container_width=True, hide_index=True)
 
 # ==========================================
-# MÓDULO: DASHBOARD Y CIERRE (CON ARQUEO RESTAURADO)
+# MÓDULO: DASHBOARD Y CIERRE
 # ==========================================
 elif modulo == "📊 Dashboard / Cierre Caja":
     st.title("📊 Panel de Control y Cierre de Caja")
@@ -1136,9 +865,9 @@ elif modulo == "📊 Dashboard / Cierre Caja":
     hoy = fecha_seleccionada.strftime("%Y-%m-%d")
     param_hoy = f"{hoy}%"
     
-    query_ventas = "SELECT * FROM ventas_maestro WHERE fecha LIKE ?"
-    query_egresos = "SELECT total FROM egresos_maestro WHERE fecha LIKE ?"
-    query_costos = """
+    df_ventas_hoy = consultar_df("SELECT * FROM ventas_maestro WHERE fecha LIKE ?", (param_hoy,))
+    df_egresos_hoy = consultar_df("SELECT total FROM egresos_maestro WHERE fecha LIKE ?", (param_hoy,))
+    df_costos_hoy = consultar_df("""
         SELECT SUM(
             COALESCE(vd.unidades_stock, vd.cantidad) * (
                 CASE 
@@ -1153,11 +882,7 @@ elif modulo == "📊 Dashboard / Cierre Caja":
         WHERE vm.fecha LIKE ? 
           AND vm.metodo_pago != 'Consumo Interno' 
           AND vm.metodo_pago NOT LIKE 'Abono%'
-    """
-    
-    df_ventas_hoy = pd.read_sql_query(query_ventas, conn, params=(param_hoy,))
-    df_egresos_hoy = pd.read_sql_query(query_egresos, conn, params=(param_hoy,))
-    df_costos_hoy = pd.read_sql_query(query_costos, conn, params=(param_hoy,))
+    """, (param_hoy,))
     
     if not df_ventas_hoy.empty:
         df_ventas_comerciales = df_ventas_hoy[(~df_ventas_hoy['metodo_pago'].str.startswith('Abono', na=False)) & (df_ventas_hoy['metodo_pago'] != 'Consumo Interno')]
@@ -1167,7 +892,7 @@ elif modulo == "📊 Dashboard / Cierre Caja":
         df_abonos = pd.DataFrame(columns=['subtotal', 'total', 'metodo_pago'])
         
     valor_mercancia_despachada = df_ventas_comerciales['subtotal'].sum() if not df_ventas_comerciales.empty else 0.0
-    costo_mercancia = df_costos_hoy.iloc[0]['costo_total'] if not df_costos_hoy.empty and pd.notna(df_costos_hoy.iloc[0]['costo_total']) else 0.0
+    costo_mercancia = float(df_costos_hoy.iloc[0]['costo_total']) if not df_costos_hoy.empty and pd.notna(df_costos_hoy.iloc[0]['costo_total']) else 0.0
     egresos_hoy = df_egresos_hoy['total'].sum() if not df_egresos_hoy.empty else 0.0
     
     comisiones_punto_descontadas = df_ventas_comerciales['subtotal'].sum() - df_ventas_comerciales['total'].sum()
@@ -1203,14 +928,332 @@ elif modulo == "📊 Dashboard / Cierre Caja":
     st.metric("⚖️ BALANCE ESPERADO EN CAJA", f"${caja_final:.2f}")
 
     if st.button("🏁 EJECUTAR CIERRE DE CAJA DIARIO", type="primary"):
-        cursor = conn.cursor()
-        cursor.execute("""INSERT INTO cierres_diarios 
-            (fecha, ganancia_neta, efectivo_usd, efectivo_bs, punto_neto, pago_movil_transferencia, balance_total_usd) 
-            VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (hoy, ganancia_neta, efectivo_usd_total, efectivo_bs_nominal, punto_neto_nominal, pago_movil_nominal, caja_final))
-        conn.commit()
+        conn = conectar_db()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("""INSERT INTO cierres_diarios 
+                (fecha, ganancia_neta, efectivo_usd, efectivo_bs, punto_neto, pago_movil_transferencia, balance_total_usd) 
+                VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (hoy, ganancia_neta, efectivo_usd_total, efectivo_bs_nominal, punto_neto_nominal, pago_movil_nominal, caja_final))
+            conn.commit()
+        finally:
+            conn.close()
+        cargar_cierres.clear()
         st.success("🔒 ¡Cierre guardado con éxito!")
         st.balloons()
+
+# ==========================================
+# MÓDULO: FINANZAS, GASTOS Y CAPITAL (UNIFICADO)
+# ==========================================
+elif modulo == "💰 Finanzas, Gastos y Capital":
+    st.title("💰 Módulo de Finanzas, Gastos y Capital")
+    st.caption("Tesorería unificada, compras de mercancía y gastos operativos.")
+    
+    PIN_SECRETO = "1234"
+    password_input = st.text_input("🔒 Contraseña de seguridad:", type="password")
+    
+    if password_input != PIN_SECRETO:
+        if password_input != "":
+            st.error("❌ Contraseña incorrecta.")
+        st.stop()
+    
+    st.success("🔓 Acceso autorizado.")
+    st.markdown("---")
+    
+    # Consultas agregadas directas en SQL (mucho más rápido que traer todas las filas)
+    df_mov_agg = consultar_df("""
+        SELECT
+            COALESCE(SUM(CASE WHEN tipo = 'Inyección de Capital' THEN efectivo_usd ELSE -efectivo_usd END), 0) AS ef_usd,
+            COALESCE(SUM(CASE WHEN tipo = 'Inyección de Capital' THEN efectivo_bs ELSE -efectivo_bs END), 0) AS ef_bs,
+            COALESCE(SUM(CASE WHEN tipo = 'Inyección de Capital' THEN bancos_bs ELSE -bancos_bs END), 0) AS bancos_bs
+        FROM movimientos_capital
+    """)
+    df_ven_agg = consultar_df("""
+        SELECT
+            COALESCE(SUM(monto_efectivo_usd), 0) AS ef_usd,
+            COALESCE(SUM(monto_efectivo_bs), 0) AS ef_bs,
+            COALESCE(SUM(monto_pago_movil + monto_punto), 0) AS bancos_bs
+        FROM ventas_maestro
+        WHERE metodo_pago != 'Consumo Interno'
+    """)
+    df_egr_agg = consultar_df("""
+        SELECT
+            COALESCE(SUM(monto_efectivo_usd), 0) AS ef_usd,
+            COALESCE(SUM(monto_efectivo_bs), 0) AS ef_bs,
+            COALESCE(SUM(monto_bancos_bs), 0) AS bancos_bs
+        FROM egresos_maestro
+    """)
+
+    acum_ef_usd = float(df_mov_agg.iloc[0]['ef_usd']) + float(df_ven_agg.iloc[0]['ef_usd']) - float(df_egr_agg.iloc[0]['ef_usd'])
+    acum_ef_bs = float(df_mov_agg.iloc[0]['ef_bs']) + float(df_ven_agg.iloc[0]['ef_bs']) - float(df_egr_agg.iloc[0]['ef_bs'])
+    acum_bancos_bs = float(df_mov_agg.iloc[0]['bancos_bs']) + float(df_ven_agg.iloc[0]['bancos_bs']) - float(df_egr_agg.iloc[0]['bancos_bs'])
+                
+    st.markdown("### 🏛️ Saldos Reales")
+    col_s1, col_s2, col_s3 = st.columns(3)
+    col_s1.metric("💵 Ef. USD", f"${acum_ef_usd:,.2f}")
+    col_s2.metric("💵 Ef. Bs", f"{acum_ef_bs:,.2f} Bs.")
+    col_s3.metric("🏦 Bancos", f"{acum_bancos_bs:,.2f} Bs.")
+    
+    st.markdown("---")
+    tab_gastos, tab_capital, tab_hist_gastos = st.tabs([
+        "💸 Registrar Gasto / Compra", "🏦 Movimiento de Capital", "📋 Últimos Gastos"
+    ])
+    
+    with tab_gastos:
+        with st.form("form_egresos_unificado"):
+            tipo_gasto = st.selectbox("Tipo de Gasto", [
+                "Compra de Mercancía / Insumos",
+                "Pago de Salarios",
+                "Servicios Públicos",
+                "Alquiler / Condominio",
+                "Flete / Transporte",
+                "Seguro de Punto de Venta",
+                "Impuestos / Alcaldía",
+                "Otros Gastos Operativos"
+            ])
+            desc_gasto = st.text_input("Detalle / Proveedor", placeholder="Ej: Compra distribuidora, Pago luz...")
+            col_g1, col_g2 = st.columns(2)
+            with col_g1:
+                moneda_egreso = st.selectbox("Moneda del Gasto", ["Dólares ($)", "Bolívares (Bs.)"])
+                monto_eg = st.number_input("Monto", min_value=0.0, format="%.2f")
+            with col_g2:
+                origen_egreso = st.selectbox("¿De dónde salió el dinero?", ["Efectivo USD", "Efectivo Bs.", "Banco / Cuenta Bs."])
+            
+            if st.form_submit_button("💾 Registrar Gasto", type="primary"):
+                if monto_eg <= 0:
+                    st.error("❌ Monto inválido.")
+                else:
+                    if moneda_egreso == "Dólares ($)":
+                        m_usd = monto_eg
+                        m_bs = monto_eg * tasa_dolar
+                    else:
+                        m_bs = monto_eg
+                        m_usd = monto_eg / tasa_dolar if tasa_dolar > 0 else 0.0
+                        
+                    ef_usd_reg = m_usd if origen_egreso == "Efectivo USD" else 0.0
+                    ef_bs_reg = m_bs if origen_egreso == "Efectivo Bs." else 0.0
+                    bancos_reg = m_bs if origen_egreso == "Banco / Cuenta Bs." else 0.0
+                    
+                    conn = conectar_db()
+                    try:
+                        cursor = conn.cursor()
+                        cursor.execute("""INSERT INTO egresos_maestro 
+                            (fecha, proveedor, tipo_gasto, subtotal, porcentaje_impuesto, monto_impuesto, total, origen_fondo, monto_efectivo_usd, monto_efectivo_bs, monto_bancos_bs) 
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), desc_gasto, tipo_gasto, m_usd, 0.0, 0.0, m_usd, origen_egreso, ef_usd_reg, ef_bs_reg, bancos_reg))
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    st.success("✔️ Gasto registrado y descontado de los saldos.")
+                    st.rerun()
+
+    with tab_capital:
+        with st.form("form_mov_capital_separado"):
+            tipo_mov = st.selectbox("Operación", ["Inyección de Capital", "Retiro de Capital"])
+            m_ef_usd = st.number_input("Efectivo USD ($)", min_value=0.0, value=0.0)
+            m_ef_bs = st.number_input("Efectivo Bs.", min_value=0.0, value=0.0)
+            m_bancos_bs = st.number_input("Banco (Bs.)", min_value=0.0, value=0.0)
+            concepto_mov = st.text_input("Concepto", placeholder="Descripción...")
+            
+            if st.form_submit_button("💾 Guardar Movimiento", type="primary"):
+                if m_ef_usd <= 0 and m_ef_bs <= 0 and m_bancos_bs <= 0:
+                    st.error("❌ Ingresa un monto válido.")
+                else:
+                    conn = conectar_db()
+                    try:
+                        cursor = conn.cursor()
+                        cursor.execute("""INSERT INTO movimientos_capital 
+                            (fecha, tipo, efectivo_usd, efectivo_bs, bancos_bs, concepto) 
+                            VALUES (?, ?, ?, ?, ?, ?)""",
+                            (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), tipo_mov, m_ef_usd, m_ef_bs, m_bancos_bs, concepto_mov if concepto_mov else tipo_mov))
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    st.success("✔️ Movimiento registrado.")
+                    st.rerun()
+
+    with tab_hist_gastos:
+        df_ult_gastos = consultar_df("""
+            SELECT fecha AS 'Fecha', tipo_gasto AS 'Tipo', proveedor AS 'Detalle', 
+                   ROUND(total, 2) AS 'Monto Ref ($)', origen_fondo AS 'Origen'
+            FROM egresos_maestro 
+            ORDER BY id DESC LIMIT 30
+        """)
+        if not df_ult_gastos.empty:
+            st.dataframe(df_ult_gastos, use_container_width=True, hide_index=True)
+        else:
+            st.info("No hay gastos registrados aún.")
+
+# ==========================================
+# MÓDULO: DEUDORES (FIADOS)
+# ==========================================
+elif modulo == "👥 Control de Deudores (Fiados)":
+    st.title("👥 Cuentas por Cobrar (Fiados)")
+    st.caption("Desglose individual por deudor y abonos.")
+    
+    df_deudas = cargar_deudas_activas()
+    
+    if not df_deudas.empty:
+        for _, row in df_deudas.iterrows():
+            d_id = int(row['id'])
+            cliente_actual = row['cliente']
+            saldo_usd = float(row['saldo_pendiente'])
+            saldo_bs = saldo_usd * tasa_dolar
+            fecha_origen = row['fecha_origen']
+            
+            with st.expander(f"👤 **{cliente_actual}** — Deuda: **${saldo_usd:.2f}** *({saldo_bs:,.2f} Bs.)*"):
+                df_articulos = consultar_df("""
+                    SELECT p.nombre, p.es_pesado, vd.cantidad, vd.precio_unitario, vm.fecha
+                    FROM ventas_detalle vd
+                    JOIN productos p ON vd.producto_id = p.id
+                    JOIN ventas_maestro vm ON vd.venta_id = vm.id
+                    WHERE vm.cliente = ? 
+                      AND vm.metodo_pago = 'Fiado (Crédito)'
+                      AND vm.fecha >= ?
+                    ORDER BY vm.fecha DESC
+                """, (cliente_actual, fecha_origen))
+                
+                if not df_articulos.empty:
+                    items_formateados = []
+                    for _, art in df_articulos.iterrows():
+                        p_u_usd = float(art['precio_unitario'])
+                        p_u_bs = p_u_usd * tasa_dolar
+                        cant = float(art['cantidad'])
+                        sub_usd = cant * p_u_usd
+                        sub_bs = sub_usd * tasa_dolar
+                        es_pes = int(art.get('es_pesado', 0) or 0) == 1
+                        cant_str = f"{cant:.3f} Kg" if es_pes else f"{int(cant)}"
+                        items_formateados.append({
+                            "Fecha": art['fecha'],
+                            "Artículo": art['nombre'],
+                            "Cant.": cant_str,
+                            "Precio Unit. ($)": f"${p_u_usd:.2f}",
+                            "Precio Unit. (Bs.)": f"{p_u_bs:,.2f} Bs.",
+                            "Subtotal ($)": f"${sub_usd:.2f}",
+                            "Subtotal (Bs.)": f"{sub_bs:,.2f} Bs."
+                        })
+                    st.dataframe(pd.DataFrame(items_formateados), use_container_width=True, hide_index=True)
+                else:
+                    st.info("Sin artículos detallados para esta cuenta.")
+
+                monto_abono = st.number_input("Monto a abonar ($)", min_value=0.01, max_value=saldo_usd, value=saldo_usd, key=f"abono_{d_id}")
+                metodo_pago_abono = st.selectbox("Método de Abono", ["Efectivo (Divisa/USD)", "Efectivo (Bolívares)", "Pago Móvil / Transferencia", "Punto de Venta (Tarjeta)"], key=f"metodo_abono_{d_id}")
+                
+                if st.button("✅ Procesar Abono", key=f"btn_abono_{d_id}", type="primary"):
+                    conn = conectar_db()
+                    try:
+                        cursor = conn.cursor()
+                        nuevo_bal = round(saldo_usd - monto_abono, 2)
+                        ahora_exacto = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        
+                        if nuevo_bal < 0.01:
+                            cursor.execute("DELETE FROM deudas WHERE id = ?", (d_id,))
+                        else:
+                            cursor.execute("UPDATE deudas SET saldo_pendiente = ?, ultima_actualizacion = ? WHERE id = ?", (nuevo_bal, ahora_exacto, d_id))
+                        
+                        m_ef_usd = monto_abono if metodo_pago_abono == "Efectivo (Divisa/USD)" else 0.0
+                        m_ef_bs = (monto_abono * tasa_dolar) if metodo_pago_abono == "Efectivo (Bolívares)" else 0.0
+                        m_pm = (monto_abono * tasa_dolar) if metodo_pago_abono == "Pago Móvil / Transferencia" else 0.0
+                        m_ptv = (monto_abono * tasa_dolar * 0.98) if metodo_pago_abono == "Punto de Venta (Tarjeta)" else 0.0
+                        monto_ingreso_caja = monto_abono if metodo_pago_abono != "Punto de Venta (Tarjeta)" else monto_abono * 0.98
+                            
+                        cursor.execute("""INSERT INTO ventas_maestro 
+                            (fecha, subtotal, impuesto, total, metodo_pago, cliente, monto_efectivo_usd, monto_efectivo_bs, monto_pago_movil, monto_punto) 
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (ahora_exacto, monto_abono, 0.0, monto_ingreso_caja, f"Abono - {metodo_pago_abono}", f"Abono Deuda - {cliente_actual}", m_ef_usd, m_ef_bs, m_pm, m_ptv))
+                        
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    limpiar_caches()
+                    st.success("✅ Abono procesado con éxito.")
+                    st.rerun()
+    else:
+        st.success("🎉 ¡Todos los clientes están al día!")
+
+# ==========================================
+# MÓDULO: MANTENIMIENTO
+# ==========================================
+elif modulo == "🛠️ Mantenimiento de Sistema":
+    st.title("🛠️ Mantenimiento del Sistema")
+    st.caption("Herramientas de control administrativo y corrección de registros.")
+    
+    tab_borrado, tab_limpieza = st.tabs(["🎯 Borrado Quirúrgico", "🧹 Reseteo Total"])
+    
+    with tab_borrado:
+        st.subheader("Eliminar Registros Específicos")
+        st.write("Selecciona y elimina transacciones erróneas o deudas fantasma de forma directa.")
+        
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            st.markdown("#### 1️⃣ Venta o Abono")
+            df_ventas_err = consultar_df("SELECT id, fecha, metodo_pago, total, cliente FROM ventas_maestro ORDER BY id DESC LIMIT 20")
+            
+            if not df_ventas_err.empty:
+                st.dataframe(df_ventas_err, use_container_width=True, hide_index=True)
+                id_venta_del = st.selectbox("ID de la Venta/Abono a borrar:", df_ventas_err['id'].tolist())
+                
+                if st.button("🗑️ Borrar Venta Seleccionada", type="primary"):
+                    conn = conectar_db()
+                    try:
+                        cursor = conn.cursor()
+                        cursor.execute("DELETE FROM ventas_detalle WHERE venta_id=?", (int(id_venta_del),))
+                        cursor.execute("DELETE FROM ventas_maestro WHERE id=?", (int(id_venta_del),))
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    limpiar_caches()
+                    st.success(f"Venta/Abono {id_venta_del} eliminado con éxito.")
+                    st.rerun()
+            else:
+                st.info("No hay ventas registradas recientemente.")
+                
+        with col2:
+            st.markdown("#### 2️⃣ Deuda / Fiado")
+            df_deudas_err = consultar_df("SELECT id, cliente, monto_total, saldo_pendiente FROM deudas ORDER BY id DESC")
+            
+            if not df_deudas_err.empty:
+                st.dataframe(df_deudas_err, use_container_width=True, hide_index=True)
+                id_deuda_del = st.selectbox("ID de la Deuda a borrar:", df_deudas_err['id'].tolist())
+                
+                if st.button("🗑️ Borrar Deuda Seleccionada", type="primary"):
+                    conn = conectar_db()
+                    try:
+                        cursor = conn.cursor()
+                        cursor.execute("DELETE FROM deudas WHERE id=?", (int(id_deuda_del),))
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    limpiar_caches()
+                    st.success(f"Deuda {id_deuda_del} eliminada del registro.")
+                    st.rerun()
+            else:
+                st.info("No hay deudas registradas actualmente.")
+
+    with tab_limpieza:
+        st.warning("⚠️ **¡Atención!** Esta sección borra todos los movimientos financieros, ventas, egresos y deudas de golpe. El inventario de productos se mantiene intacto.")
+        confirmar_limpieza = st.checkbox("Entiendo las consecuencias y deseo borrar TODOS los movimientos financieros permanentemente.")
+        
+        if st.button("🚨 BORRAR MOVIMIENTOS FINANCIEROS", disabled=not confirmar_limpieza, type="primary"):
+            conn = conectar_db()
+            try:
+                cursor = conn.cursor()
+                tablas_a_limpiar = [
+                    'ventas_maestro', 'ventas_detalle', 'egresos_maestro', 
+                    'egresos_detalle', 'deudas', 'historial_inventario', 'notas_generales', 'cierres_diarios', 'movimientos_capital', 'prestamos_personales'
+                ]
+                for tabla in tablas_a_limpiar:
+                    try:
+                        cursor.execute(f"DELETE FROM {tabla}")
+                    except Exception:
+                        pass
+                conn.commit()
+            finally:
+                conn.close()
+            limpiar_caches()
+            st.success("✅ Sistema limpiado por completo.")
+            st.balloons()
 
 # ==========================================
 # MÓDULO: HISTORIAL DE CIERRES
@@ -1218,7 +1261,7 @@ elif modulo == "📊 Dashboard / Cierre Caja":
 elif modulo == "📜 Historial de Cierres":
     st.title("📜 Historial de Cierres")
     
-    df_cierres = pd.read_sql_query("SELECT fecha as 'Fecha', ganancia_neta as 'Ganancia ($)', balance_total_usd as 'Balance ($)' FROM cierres_diarios ORDER BY id DESC", conn)
+    df_cierres = cargar_cierres()
     
     if not df_cierres.empty:
         st.dataframe(df_cierres, use_container_width=True, hide_index=True)
@@ -1236,6 +1279,3 @@ elif modulo == "📜 Historial de Cierres":
         )
     else:
         st.info("No hay cierres registrados.")
-
-if conn:
-    conn.close()
