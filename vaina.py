@@ -1350,13 +1350,14 @@ elif modulo == "👥 Control de Deudores (Fiados)":
             placeholders = ",".join(["?"] * len(clientes_lista))
             
             df_all_articulos = consultar_df(f"""
-                SELECT vm.cliente, p.nombre, p.es_pesado, vd.cantidad, vd.precio_unitario, vm.fecha
+                SELECT vd.id AS detalle_id, vd.venta_id, vd.producto_id, COALESCE(vd.unidades_stock, vd.cantidad) AS unidades_stock,
+                       vm.cliente, p.nombre, p.es_pesado, vd.cantidad, vd.precio_unitario, vm.fecha
                 FROM ventas_detalle vd
                 JOIN productos p ON vd.producto_id = p.id
                 JOIN ventas_maestro vm ON vd.venta_id = vm.id
                 WHERE vm.cliente IN ({placeholders})
                   AND vm.metodo_pago = 'Fiado (Crédito)'
-                ORDER BY vm.fecha DESC
+                ORDER BY vm.fecha DESC, vd.id DESC
             """, tuple(clientes_lista))
             
             clientes_abono_lista = [f"Abono Deuda - {c}" for c in clientes_lista]
@@ -1486,13 +1487,19 @@ elif modulo == "👥 Control de Deudores (Fiados)":
                         if not df_art_cli.empty:
                             st.markdown("**🛒 Artículos Fiados:**")
                             items_formateados = []
+                            opciones_borrar_art = []
                             for _, art in df_art_cli.iterrows():
+                                det_id = int(art['detalle_id'])
+                                v_id_art = int(art['venta_id'])
+                                p_id_art = int(art['producto_id'])
+                                u_stk_art = float(art['unidades_stock'] or art['cantidad'] or 0.0)
                                 p_u_usd = float(art['precio_unitario'])
                                 cant = float(art['cantidad'])
-                                sub_usd = cant * p_u_usd
+                                sub_usd = round(cant * p_u_usd, 2)
                                 es_pes = int(art.get('es_pesado', 0) or 0) == 1
                                 cant_str = f"{cant:.3f} Kg" if es_pes else f"{int(cant)}"
                                 items_formateados.append({
+                                    "ID": det_id,
                                     "Fecha": str(art['fecha'])[:16],
                                     "Artículo": art['nombre'],
                                     "Cant.": cant_str,
@@ -1500,7 +1507,73 @@ elif modulo == "👥 Control de Deudores (Fiados)":
                                     "Total ($)": f"${sub_usd:.2f}",
                                     "Total (Bs.)": f"{sub_usd * tasa_dolar:,.2f}"
                                 })
+                                opciones_borrar_art.append({
+                                    "detalle_id": det_id,
+                                    "venta_id": v_id_art,
+                                    "producto_id": p_id_art,
+                                    "unidades_stock": u_stk_art,
+                                    "monto_usd": sub_usd,
+                                    "label": f"#{det_id} · {art['nombre']} ({cant_str}) — ${sub_usd:.2f} [{str(art['fecha'])[:10]}]"
+                                })
                             st.dataframe(pd.DataFrame(items_formateados), use_container_width=True, hide_index=True)
+
+                            with st.expander("🗑️ Quitar un artículo erróneo de esta cuenta", expanded=False):
+                                mapa_art = {o["label"]: o for o in opciones_borrar_art}
+                                sel_art_lbl = st.selectbox(
+                                    "Selecciona el artículo a eliminar:",
+                                    list(mapa_art.keys()),
+                                    key=f"sel_art_del_{d_id}"
+                                )
+                                dev_stock_art = st.checkbox(
+                                    "Devolver unidades/peso al stock del producto",
+                                    value=True,
+                                    key=f"dev_stk_art_{d_id}"
+                                )
+                                if st.button("🗑️ Eliminar Artículo y Descontar Saldo", key=f"btn_del_art_{d_id}", type="primary"):
+                                    chosen = mapa_art[sel_art_lbl]
+                                    conn = conectar_db()
+                                    try:
+                                        cursor = conn.cursor()
+                                        ahora_exacto = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                                        monto_restar = float(chosen["monto_usd"])
+                                        v_id_c = int(chosen["venta_id"])
+                                        d_det_c = int(chosen["detalle_id"])
+
+                                        cursor.execute("DELETE FROM ventas_detalle WHERE id = ?", (d_det_c,))
+
+                                        if dev_stock_art and chosen["unidades_stock"] > 0:
+                                            cursor.execute(
+                                                "UPDATE productos SET stock = stock + ? WHERE id = ?",
+                                                (float(chosen["unidades_stock"]), int(chosen["producto_id"]))
+                                            )
+
+                                        # Actualizar totales de la venta asociada
+                                        cursor.execute("SELECT COUNT(*), COALESCE(SUM(cantidad * precio_unitario), 0.0) FROM ventas_detalle WHERE venta_id = ?", (v_id_c,))
+                                        cnt_rem, sub_rem = cursor.fetchone()
+                                        sub_rem = float(sub_rem or 0.0)
+                                        if int(cnt_rem or 0) == 0:
+                                            cursor.execute("DELETE FROM ventas_maestro WHERE id = ?", (v_id_c,))
+                                        else:
+                                            cursor.execute(
+                                                "UPDATE ventas_maestro SET subtotal = ?, total = ? WHERE id = ?",
+                                                (round(sub_rem, 2), round(sub_rem, 2), v_id_c)
+                                            )
+
+                                        # Descontar el monto del artículo del saldo pendiente y monto total del deudor
+                                        cursor.execute(
+                                            """UPDATE deudas
+                                               SET monto_total = MAX(0.0, ROUND(monto_total - ?, 2)),
+                                                   saldo_pendiente = MAX(0.0, ROUND(saldo_pendiente - ?, 2)),
+                                                   ultima_actualizacion = ?
+                                               WHERE id = ?""",
+                                            (monto_restar, monto_restar, ahora_exacto, d_id)
+                                        )
+                                        conn.commit()
+                                    finally:
+                                        conn.close()
+                                    limpiar_caches()
+                                    st.success(f"Artículo eliminado y descontados ${monto_restar:.2f} de la cuenta de {cliente_actual}.")
+                                    st.rerun()
                         elif row['detalles']:
                             st.info(f"📝 Detalle registrado: {row['detalles']}")
                         else:
@@ -1593,23 +1666,47 @@ elif modulo == "🛠️ Mantenimiento de Sistema":
         
         with col1:
             st.markdown("#### 1️⃣ Venta o Abono")
-            df_ventas_err = consultar_df("SELECT id, fecha, metodo_pago, total, cliente FROM ventas_maestro ORDER BY id DESC LIMIT 20")
+            df_ventas_err = consultar_df("SELECT id, fecha, metodo_pago, subtotal, total, cliente FROM ventas_maestro ORDER BY id DESC LIMIT 20")
             
             if not df_ventas_err.empty:
                 st.dataframe(df_ventas_err, use_container_width=True, hide_index=True)
                 id_venta_del = st.selectbox("ID de la Venta/Abono a borrar:", df_ventas_err['id'].tolist())
+                ajustar_deuda_y_stock = st.checkbox("Restar de la deuda (si era Fiado) y devolver stock", value=True, key="chk_aj_venta")
                 
                 if st.button("🗑️ Borrar Venta Seleccionada", type="primary"):
                     conn = conectar_db()
                     try:
                         cursor = conn.cursor()
-                        cursor.execute("DELETE FROM ventas_detalle WHERE venta_id=?", (int(id_venta_del),))
-                        cursor.execute("DELETE FROM ventas_maestro WHERE id=?", (int(id_venta_del),))
+                        v_id_int = int(id_venta_del)
+                        cursor.execute("SELECT metodo_pago, subtotal, cliente, fecha FROM ventas_maestro WHERE id=?", (v_id_int,))
+                        v_row = cursor.fetchone()
+                        
+                        cursor.execute("SELECT producto_id, COALESCE(unidades_stock, cantidad) FROM ventas_detalle WHERE venta_id=?", (v_id_int,))
+                        det_rows = cursor.fetchall()
+                        
+                        if ajustar_deuda_y_stock and det_rows:
+                            for p_id_d, u_stk_d in det_rows:
+                                if p_id_d is not None and u_stk_d:
+                                    cursor.execute("UPDATE productos SET stock = stock + ? WHERE id = ?", (float(u_stk_d), int(p_id_d)))
+                        
+                        if ajustar_deuda_y_stock and v_row and v_row[0] == "Fiado (Crédito)" and v_row[2]:
+                            monto_fiado_borrar = float(v_row[1] or 0.0)
+                            cli_fiado = v_row[2]
+                            cursor.execute("""
+                                UPDATE deudas
+                                SET monto_total = MAX(0.0, monto_total - ?),
+                                    saldo_pendiente = MAX(0.0, saldo_pendiente - ?),
+                                    ultima_actualizacion = ?
+                                WHERE cliente = ? AND saldo_pendiente >= 0.01
+                            """, (monto_fiado_borrar, monto_fiado_borrar, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), cli_fiado))
+                        
+                        cursor.execute("DELETE FROM ventas_detalle WHERE venta_id=?", (v_id_int,))
+                        cursor.execute("DELETE FROM ventas_maestro WHERE id=?", (v_id_int,))
                         conn.commit()
                     finally:
                         conn.close()
                     limpiar_caches()
-                    st.success(f"Venta/Abono {id_venta_del} eliminado con éxito.")
+                    st.success(f"Venta/Abono {id_venta_del} eliminado y deuda/stock sincronizados.")
                     st.rerun()
             else:
                 st.info("No hay ventas registradas recientemente.")
