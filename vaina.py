@@ -1289,85 +1289,259 @@ elif modulo == "💰 Finanzas, Gastos y Capital":
 # ==========================================
 elif modulo == "👥 Control de Deudores (Fiados)":
     st.title("👥 Cuentas por Cobrar (Fiados)")
-    st.caption("Desglose individual por deudor y abonos.")
+    st.caption(f"Gestión profesional de cartera, antigüedad, abonos duales ($ / Bs.) y estados de cuenta · Tasa: **{tasa_dolar:,.2f} Bs./$**")
     
-    df_deudas = cargar_deudas_activas()
+    # Una sola consulta SQL con fechas completas para minimizar roundtrips a Turso/SQLite
+    df_deudas = consultar_df("""
+        SELECT id, cliente, monto_total, saldo_pendiente, fecha_origen, ultima_actualizacion, detalles
+        FROM deudas
+        WHERE saldo_pendiente >= 0.01
+        ORDER BY saldo_pendiente DESC, cliente ASC
+    """)
     
     if not df_deudas.empty:
-        for _, row in df_deudas.iterrows():
-            d_id = int(row['id'])
-            cliente_actual = row['cliente']
-            saldo_usd = float(row['saldo_pendiente'])
-            saldo_bs = saldo_usd * tasa_dolar
-            fecha_origen = row['fecha_origen']
+        total_cartera_usd = float(df_deudas['saldo_pendiente'].sum())
+        total_cartera_bs = total_cartera_usd * tasa_dolar
+        cant_deudores = len(df_deudas)
+        
+        # Calcular días de antigüedad por deudor
+        ahora_dt = datetime.now()
+        def calc_dias(f_str):
+            try:
+                dt = datetime.strptime(str(f_str)[:19], "%Y-%m-%d %H:%M:%S")
+                return max(0, (ahora_dt - dt).days)
+            except Exception:
+                return 0
+                
+        df_deudas['dias_mora'] = df_deudas['fecha_origen'].apply(calc_dias)
+        deudores_criticos = int((df_deudas['dias_mora'] >= 15).sum())
+        
+        # --- KPIs GLOBALES DE CARTERA ---
+        k1, k2, k3 = st.columns(3)
+        k1.metric("💰 Cartera Total ($)", f"${total_cartera_usd:,.2f}", f"{total_cartera_bs:,.2f} Bs.")
+        k2.metric("👥 Deudores Activos", f"{cant_deudores} clientes", f"Prom: ${(total_cartera_usd / cant_deudores):,.2f}")
+        k3.metric("⏳ Cuentas +15 Días", f"{deudores_criticos}", "Prioridad de cobro" if deudores_criticos > 0 else "Cartera sana")
+        
+        st.markdown("---")
+        
+        # --- FILTROS RÁPIDOS EN MEMORIA (CERO CONSULTAS EXTRA) ---
+        col_f1, col_f2 = st.columns([2, 1])
+        with col_f1:
+            filtro_cliente = st.text_input("🔎 Buscar deudor por nombre:", placeholder="Escribe el nombre...")
+        with col_f2:
+            orden_deudores = st.selectbox("Ordenar por:", ["Mayor saldo ($)", "Más antiguos (días)", "Nombre (A-Z)"])
             
-            with st.expander(f"👤 **{cliente_actual}** — Deuda: **${saldo_usd:.2f}** *({saldo_bs:,.2f} Bs.)*"):
-                df_articulos = consultar_df("""
-                    SELECT p.nombre, p.es_pesado, vd.cantidad, vd.precio_unitario, vm.fecha
-                    FROM ventas_detalle vd
-                    JOIN productos p ON vd.producto_id = p.id
-                    JOIN ventas_maestro vm ON vd.venta_id = vm.id
-                    WHERE vm.cliente = ? 
-                      AND vm.metodo_pago = 'Fiado (Crédito)'
-                      AND vm.fecha >= ?
-                    ORDER BY vm.fecha DESC
-                """, (cliente_actual, fecha_origen))
+        df_filtrado = df_deudas.copy()
+        if filtro_cliente.strip():
+            df_filtrado = df_filtrado[df_filtrado['cliente'].str.contains(filtro_cliente.strip(), case=False, na=False)]
+            
+        if orden_deudores == "Mayor saldo ($)":
+            df_filtrado = df_filtrado.sort_values(by=["saldo_pendiente", "cliente"], ascending=[False, True])
+        elif orden_deudores == "Más antiguos (días)":
+            df_filtrado = df_filtrado.sort_values(by=["dias_mora", "saldo_pendiente"], ascending=[False, False])
+        else:
+            df_filtrado = df_filtrado.sort_values(by="cliente", ascending=True)
+            
+        if df_filtrado.empty:
+            st.info("No hay deudores que coincidan con la búsqueda.")
+        else:
+            # Precargar en 2 consultas batcheadas los movimientos y artículos de los clientes filtrados (evita N+1 queries)
+            clientes_lista = df_filtrado['cliente'].tolist()
+            placeholders = ",".join(["?"] * len(clientes_lista))
+            
+            df_all_articulos = consultar_df(f"""
+                SELECT vm.cliente, p.nombre, p.es_pesado, vd.cantidad, vd.precio_unitario, vm.fecha
+                FROM ventas_detalle vd
+                JOIN productos p ON vd.producto_id = p.id
+                JOIN ventas_maestro vm ON vd.venta_id = vm.id
+                WHERE vm.cliente IN ({placeholders})
+                  AND vm.metodo_pago = 'Fiado (Crédito)'
+                ORDER BY vm.fecha DESC
+            """, tuple(clientes_lista))
+            
+            clientes_abono_lista = [f"Abono Deuda - {c}" for c in clientes_lista]
+            df_all_abonos = consultar_df(f"""
+                SELECT cliente, fecha, subtotal, total, metodo_pago
+                FROM ventas_maestro
+                WHERE cliente IN ({placeholders})
+                  AND metodo_pago LIKE 'Abono%'
+                ORDER BY fecha DESC
+            """, tuple(clientes_abono_lista))
+            
+            for _, row in df_filtrado.iterrows():
+                d_id = int(row['id'])
+                cliente_actual = row['cliente']
+                saldo_usd = float(row['saldo_pendiente'])
+                monto_orig_usd = float(row['monto_total'] or saldo_usd)
+                saldo_bs = saldo_usd * tasa_dolar
+                fecha_origen = str(row['fecha_origen'] or '')
+                dias = int(row['dias_mora'])
                 
-                if not df_articulos.empty:
-                    items_formateados = []
-                    for _, art in df_articulos.iterrows():
-                        p_u_usd = float(art['precio_unitario'])
-                        p_u_bs = p_u_usd * tasa_dolar
-                        cant = float(art['cantidad'])
-                        sub_usd = cant * p_u_usd
-                        sub_bs = sub_usd * tasa_dolar
-                        es_pes = int(art.get('es_pesado', 0) or 0) == 1
-                        cant_str = f"{cant:.3f} Kg" if es_pes else f"{int(cant)}"
-                        items_formateados.append({
-                            "Fecha": art['fecha'],
-                            "Artículo": art['nombre'],
-                            "Cant.": cant_str,
-                            "Precio Unit. ($)": f"${p_u_usd:.2f}",
-                            "Precio Unit. (Bs.)": f"{p_u_bs:,.2f} Bs.",
-                            "Subtotal ($)": f"${sub_usd:.2f}",
-                            "Subtotal (Bs.)": f"{sub_bs:,.2f} Bs."
-                        })
-                    st.dataframe(pd.DataFrame(items_formateados), use_container_width=True, hide_index=True)
+                if dias >= 15:
+                    badge_tiempo = f"🔴 {dias}d"
+                elif dias >= 7:
+                    badge_tiempo = f"🟡 {dias}d"
                 else:
-                    st.info("Sin artículos detallados para esta cuenta.")
-
-                monto_abono = st.number_input("Monto a abonar ($)", min_value=0.01, max_value=saldo_usd, value=saldo_usd, key=f"abono_{d_id}")
-                metodo_pago_abono = st.selectbox("Método de Abono", ["Efectivo (Divisa/USD)", "Efectivo (Bolívares)", "Pago Móvil / Transferencia", "Punto de Venta (Tarjeta)"], key=f"metodo_abono_{d_id}")
+                    badge_tiempo = f"🟢 {dias}d" if dias > 0 else "🟢 Hoy"
                 
-                if st.button("✅ Procesar Abono", key=f"btn_abono_{d_id}", type="primary"):
-                    conn = conectar_db()
-                    try:
-                        cursor = conn.cursor()
-                        nuevo_bal = round(saldo_usd - monto_abono, 2)
-                        ahora_exacto = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                alerta_limite = " ⚠️" if saldo_usd >= 50.0 else ""
+                
+                with st.expander(f"👤 **{cliente_actual}**{alerta_limite} — Saldo: **${saldo_usd:,.2f}** *({saldo_bs:,.2f} Bs.)* · {badge_tiempo}"):
+                    # Pestañas internas para mantener la vista ultra limpia y rápida
+                    t_cobro, t_detalle, t_wa = st.tabs(["💵 Registrar Abono", "📋 Historial de Cuenta", "📲 Mensaje WhatsApp"])
+                    
+                    with t_cobro:
+                        c_m1, c_m2 = st.columns(2)
+                        with c_m1:
+                            moneda_abono = st.radio(
+                                "Moneda en que paga el cliente:",
+                                ["Dólares ($)", "Bolívares (Bs.)"],
+                                horizontal=True,
+                                key=f"mon_ab_{d_id}"
+                            )
+                        with c_m2:
+                            metodo_pago_abono = st.selectbox(
+                                "Vía de Pago:",
+                                ["Efectivo (Divisa/USD)", "Efectivo (Bolívares)", "Pago Móvil / Transferencia", "Punto de Venta (Tarjeta)"],
+                                index=0 if moneda_abono == "Dólares ($)" else 2,
+                                key=f"metodo_abono_{d_id}"
+                            )
                         
-                        if nuevo_bal < 0.01:
-                            cursor.execute("DELETE FROM deudas WHERE id = ?", (d_id,))
+                        if moneda_abono == "Dólares ($)":
+                            monto_abono_usd = st.number_input(
+                                "Monto a abonar ($):",
+                                min_value=0.01,
+                                max_value=float(round(saldo_usd, 2)),
+                                value=float(round(saldo_usd, 2)),
+                                step=1.0,
+                                format="%.2f",
+                                key=f"abono_usd_{d_id}"
+                            )
+                            equiv_bs = monto_abono_usd * tasa_dolar
+                            st.caption(f"💱 Equivalente a tasa actual: **{equiv_bs:,.2f} Bs.**")
                         else:
-                            cursor.execute("UPDATE deudas SET saldo_pendiente = ?, ultima_actualizacion = ? WHERE id = ?", (nuevo_bal, ahora_exacto, d_id))
-                        
-                        m_ef_usd = monto_abono if metodo_pago_abono == "Efectivo (Divisa/USD)" else 0.0
-                        m_ef_bs = (monto_abono * tasa_dolar) if metodo_pago_abono == "Efectivo (Bolívares)" else 0.0
-                        m_pm = (monto_abono * tasa_dolar) if metodo_pago_abono == "Pago Móvil / Transferencia" else 0.0
-                        m_ptv = (monto_abono * tasa_dolar * 0.98) if metodo_pago_abono == "Punto de Venta (Tarjeta)" else 0.0
-                        monto_ingreso_caja = monto_abono if metodo_pago_abono != "Punto de Venta (Tarjeta)" else monto_abono * 0.98
+                            max_bs = float(round(saldo_usd * tasa_dolar, 2))
+                            monto_abono_bs = st.number_input(
+                                "Monto recibido en Bolívares (Bs.):",
+                                min_value=1.0,
+                                max_value=max(1.0, max_bs),
+                                value=max(1.0, max_bs),
+                                step=10.0,
+                                format="%.2f",
+                                key=f"abono_bs_{d_id}"
+                            )
+                            monto_abono_usd = round(monto_abono_bs / tasa_dolar, 2) if tasa_dolar > 0 else 0.0
+                            # Evitar que por redondeo supere en 1 centavo el saldo
+                            if monto_abono_usd > saldo_usd:
+                                monto_abono_usd = round(saldo_usd, 2)
+                            st.caption(f"💱 Descuenta de la deuda: **${monto_abono_usd:,.2f}**")
                             
-                        cursor.execute("""INSERT INTO ventas_maestro 
-                            (fecha, subtotal, impuesto, total, metodo_pago, cliente, monto_efectivo_usd, monto_efectivo_bs, monto_pago_movil, monto_punto) 
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                            (ahora_exacto, monto_abono, 0.0, monto_ingreso_caja, f"Abono - {metodo_pago_abono}", f"Abono Deuda - {cliente_actual}", m_ef_usd, m_ef_bs, m_pm, m_ptv))
+                        nuevo_bal_prev = max(0.0, round(saldo_usd - monto_abono_usd, 2))
+                        if nuevo_bal_prev < 0.01:
+                            st.success("✅ **Este pago salda por completo la deuda ($0.00 restante).**")
+                        else:
+                            st.info(f"📉 **Saldo restante tras el abono:** ${nuevo_bal_prev:,.2f} *({nuevo_bal_prev * tasa_dolar:,.2f} Bs.)*")
                         
-                        conn.commit()
-                    finally:
-                        conn.close()
-                    limpiar_caches()
-                    st.success("✅ Abono procesado con éxito.")
-                    st.rerun()
+                        if st.button("✅ Confirmar y Procesar Abono", key=f"btn_abono_{d_id}", type="primary"):
+                            if monto_abono_usd <= 0:
+                                st.error("❌ Monto inválido.")
+                            else:
+                                conn = conectar_db()
+                                try:
+                                    cursor = conn.cursor()
+                                    ahora_exacto = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                                    
+                                    # Mantener trazabilidad: poner saldo en 0.0 en lugar de borrar la fila
+                                    cursor.execute(
+                                        "UPDATE deudas SET saldo_pendiente = ?, ultima_actualizacion = ? WHERE id = ?",
+                                        (nuevo_bal_prev, ahora_exacto, d_id)
+                                    )
+                                    
+                                    m_ef_usd = monto_abono_usd if metodo_pago_abono == "Efectivo (Divisa/USD)" else 0.0
+                                    m_ef_bs = (monto_abono_usd * tasa_dolar) if metodo_pago_abono == "Efectivo (Bolívares)" else 0.0
+                                    m_pm = (monto_abono_usd * tasa_dolar) if metodo_pago_abono == "Pago Móvil / Transferencia" else 0.0
+                                    m_ptv = (monto_abono_usd * tasa_dolar * 0.98) if metodo_pago_abono == "Punto de Venta (Tarjeta)" else 0.0
+                                    monto_ingreso_caja = monto_abono_usd if metodo_pago_abono != "Punto de Venta (Tarjeta)" else monto_abono_usd * 0.98
+                                        
+                                    cursor.execute("""INSERT INTO ventas_maestro 
+                                        (fecha, subtotal, impuesto, total, metodo_pago, cliente, monto_efectivo_usd, monto_efectivo_bs, monto_pago_movil, monto_punto) 
+                                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                        (ahora_exacto, monto_abono_usd, 0.0, monto_ingreso_caja, f"Abono - {metodo_pago_abono}", f"Abono Deuda - {cliente_actual}", m_ef_usd, m_ef_bs, m_pm, m_ptv))
+                                    
+                                    conn.commit()
+                                finally:
+                                    conn.close()
+                                limpiar_caches()
+                                st.success("✅ Abono registrado correctamente.")
+                                st.rerun()
+                                
+                    with t_detalle:
+                        st.caption(f"📅 Inicio de cuenta: **{fecha_origen}** · Acumulado histórico del ciclo: **${monto_orig_usd:,.2f}**")
+                        
+                        df_art_cli = df_all_articulos[
+                            (df_all_articulos['cliente'] == cliente_actual) &
+                            (df_all_articulos['fecha'] >= fecha_origen)
+                        ] if not df_all_articulos.empty else pd.DataFrame()
+                        
+                        if not df_art_cli.empty:
+                            st.markdown("**🛒 Artículos Fiados:**")
+                            items_formateados = []
+                            for _, art in df_art_cli.iterrows():
+                                p_u_usd = float(art['precio_unitario'])
+                                cant = float(art['cantidad'])
+                                sub_usd = cant * p_u_usd
+                                es_pes = int(art.get('es_pesado', 0) or 0) == 1
+                                cant_str = f"{cant:.3f} Kg" if es_pes else f"{int(cant)}"
+                                items_formateados.append({
+                                    "Fecha": str(art['fecha'])[:16],
+                                    "Artículo": art['nombre'],
+                                    "Cant.": cant_str,
+                                    "Unit ($)": f"${p_u_usd:.2f}",
+                                    "Total ($)": f"${sub_usd:.2f}",
+                                    "Total (Bs.)": f"{sub_usd * tasa_dolar:,.2f}"
+                                })
+                            st.dataframe(pd.DataFrame(items_formateados), use_container_width=True, hide_index=True)
+                        elif row['detalles']:
+                            st.info(f"📝 Detalle registrado: {row['detalles']}")
+                        else:
+                            st.info("Sin artículos detallados para esta cuenta.")
+                            
+                        df_ab_cli = df_all_abonos[
+                            (df_all_abonos['cliente'] == f"Abono Deuda - {cliente_actual}") &
+                            (df_all_abonos['fecha'] >= fecha_origen)
+                        ] if not df_all_abonos.empty else pd.DataFrame()
+                        
+                        if not df_ab_cli.empty:
+                            st.markdown("**🤝 Abonos Realizados en este Ciclo:**")
+                            abonos_fmt = []
+                            for _, ab in df_ab_cli.iterrows():
+                                ab_u = float(ab['subtotal'])
+                                abonos_fmt.append({
+                                    "Fecha": str(ab['fecha'])[:16],
+                                    "Método": str(ab['metodo_pago']).replace("Abono - ", ""),
+                                    "Abonado ($)": f"${ab_u:,.2f}",
+                                    "Equiv. (Bs.)": f"{ab_u * tasa_dolar:,.2f} Bs."
+                                })
+                            st.dataframe(pd.DataFrame(abonos_fmt), use_container_width=True, hide_index=True)
+                            
+                    with t_wa:
+                        lineas_wa = [
+                            f"Hola *{cliente_actual}*, saludos de *Punto Yali* 👋",
+                            f"Te compartimos el resumen de tu cuenta pendiente al día *{datetime.now().strftime('%d/%m/%Y')}*:",
+                            ""
+                        ]
+                        if not df_art_cli.empty:
+                            for _, art in df_art_cli.iterrows():
+                                cant = float(art['cantidad'])
+                                sub_u = cant * float(art['precio_unitario'])
+                                es_pes = int(art.get('es_pesado', 0) or 0) == 1
+                                c_lbl = f"{cant:.3f}Kg" if es_pes else f"{int(cant)}x"
+                                lineas_wa.append(f"• {c_lbl} {art['nombre']}: ${sub_u:.2f}")
+                            lineas_wa.append("")
+                        lineas_wa.append(f"💰 *Saldo Pendiente:* ${saldo_usd:,.2f} ({saldo_bs:,.2f} Bs. a tasa {tasa_dolar:,.2f})")
+                        lineas_wa.append("¡Gracias por tu preferencia! 🙏")
+                        
+                        st.code("\n".join(lineas_wa), language=None)
     else:
         st.success("🎉 ¡Todos los clientes están al día!")
 
