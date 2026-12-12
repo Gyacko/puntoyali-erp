@@ -1525,19 +1525,50 @@ elif modulo == "👥 Control de Deudores (Fiados)":
                             st.dataframe(pd.DataFrame(abonos_fmt), use_container_width=True, hide_index=True)
                             
                     with t_wa:
+                        formato_wa = st.radio(
+                            "Formato de fechas en el mensaje:",
+                            ["Agrupado por día", "Fecha al lado de cada producto"],
+                            horizontal=True,
+                            key=f"fmt_wa_{d_id}"
+                        )
+                        
                         lineas_wa = [
                             f"Hola *{cliente_actual}*, saludos de *Punto Yali* 👋",
                             f"Te compartimos el resumen de tu cuenta pendiente al día *{datetime.now().strftime('%d/%m/%Y')}*:",
                             ""
                         ]
                         if not df_art_cli.empty:
-                            for _, art in df_art_cli.iterrows():
-                                cant = float(art['cantidad'])
-                                sub_u = cant * float(art['precio_unitario'])
-                                es_pes = int(art.get('es_pesado', 0) or 0) == 1
-                                c_lbl = f"{cant:.3f}Kg" if es_pes else f"{int(cant)}x"
-                                lineas_wa.append(f"• {c_lbl} {art['nombre']}: ${sub_u:.2f}")
-                            lineas_wa.append("")
+                            df_wa = df_art_cli.copy()
+                            def _fmt_fecha_corta(f_str):
+                                s = str(f_str)
+                                try:
+                                    return datetime.strptime(s[:19], "%Y-%m-%d %H:%M:%S").strftime("%d/%m/%Y")
+                                except Exception:
+                                    return s[:10]
+                            df_wa['_fecha_dia'] = df_wa['fecha'].apply(_fmt_fecha_corta)
+                            
+                            if formato_wa == "Agrupado por día":
+                                for dia_lbl, grp in df_wa.groupby('_fecha_dia', sort=False):
+                                    subtotal_dia = sum(
+                                        float(r['cantidad']) * float(r['precio_unitario'])
+                                        for _, r in grp.iterrows()
+                                    )
+                                    lineas_wa.append(f"📅 *{dia_lbl}* (Subtotal: ${subtotal_dia:.2f}):")
+                                    for _, art in grp.iterrows():
+                                        cant = float(art['cantidad'])
+                                        sub_u = cant * float(art['precio_unitario'])
+                                        es_pes = int(art.get('es_pesado', 0) or 0) == 1
+                                        c_lbl = f"{cant:.3f}Kg" if es_pes else f"{int(cant)}x"
+                                        lineas_wa.append(f"  • {c_lbl} {art['nombre']}: ${sub_u:.2f}")
+                                    lineas_wa.append("")
+                            else:
+                                for _, art in df_wa.iterrows():
+                                    cant = float(art['cantidad'])
+                                    sub_u = cant * float(art['precio_unitario'])
+                                    es_pes = int(art.get('es_pesado', 0) or 0) == 1
+                                    c_lbl = f"{cant:.3f}Kg" if es_pes else f"{int(cant)}x"
+                                    lineas_wa.append(f"• {c_lbl} {art['nombre']} _({art['_fecha_dia']})_: ${sub_u:.2f}")
+                                lineas_wa.append("")
                         lineas_wa.append(f"💰 *Saldo Pendiente:* ${saldo_usd:,.2f} ({saldo_bs:,.2f} Bs. a tasa {tasa_dolar:,.2f})")
                         lineas_wa.append("¡Gracias por tu preferencia! 🙏")
                         
