@@ -92,6 +92,186 @@ def limpiar_caches():
     cargar_deudas_activas.clear()
     cargar_cierres.clear()
 
+def _pdf_escape(texto):
+    s = str(texto or "")
+    s = s.encode("cp1252", errors="replace").decode("cp1252")
+    s = s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    return s
+
+def _char_width_aprox(ch, font_size):
+    if ch in "ilI1.,:;'|! ":
+        return font_size * 0.28
+    if ch in "mwMW@%":
+        return font_size * 0.78
+    if ch.isupper():
+        return font_size * 0.62
+    return font_size * 0.50
+
+def _truncar_texto_pdf(texto, max_width, font_size):
+    s = str(texto or "").strip()
+    ancho = 0.0
+    res = []
+    for ch in s:
+        w = _char_width_aprox(ch, font_size)
+        if ancho + w > max_width - (font_size * 1.2):
+            return "".join(res).rstrip() + "..."
+        res.append(ch)
+        ancho += w
+    return "".join(res)
+
+def generar_pdf_inventario_precios(df_items, tasa):
+    # A4: 595 x 842 pt
+    W, H = 595.0, 842.0
+    margin_x = 40.0
+    top_y = H - 45.0
+    bottom_y = 48.0
+    row_h = 20.0
+    header_h = 24.0
+
+    col_prod_x = margin_x + 6.0
+    col_prod_max_w = 315.0
+    col_usd_right = 445.0
+    col_bs_right = W - margin_x - 6.0
+
+    fecha_hoy = datetime.now().strftime("%d/%m/%Y %I:%M %p")
+    total_articulos = len(df_items)
+
+    filas = []
+    for _, r in df_items.iterrows():
+        nombre = str(r.get("nombre", "") or "").strip()
+        precio_usd = float(r.get("precio_venta", 0.0) or 0.0)
+        es_pes = int(r.get("es_pesado", 0) or 0) == 1
+        sufijo = "/Kg" if es_pes else ""
+        precio_bs = precio_usd * float(tasa or 0.0)
+        filas.append((
+            nombre,
+            f"${precio_usd:,.2f}{sufijo}",
+            f"{precio_bs:,.2f} Bs.{sufijo}"
+        ))
+
+    paginas_cmds = []
+
+    def iniciar_pagina(es_primera):
+        c = []
+        y = top_y
+        if es_primera:
+            c.append("0.11 0.16 0.24 rg")
+            c.append(f"BT /F2 16 Tf {margin_x:.1f} {y:.1f} Td ({_pdf_escape('PUNTO YALI - LISTA DE PRECIOS')}) Tj ET")
+            y -= 18.0
+            c.append("0.38 0.42 0.48 rg")
+            sub = f"Fecha: {fecha_hoy}   |   Tasa: {tasa:,.2f} Bs./$   |   Total articulos: {total_articulos}"
+            c.append(f"BT /F1 9.5 Tf {margin_x:.1f} {y:.1f} Td ({_pdf_escape(sub)}) Tj ET")
+            y -= 18.0
+        else:
+            c.append("0.38 0.42 0.48 rg")
+            c.append(f"BT /F2 10 Tf {margin_x:.1f} {y:.1f} Td ({_pdf_escape('PUNTO YALI - LISTA DE PRECIOS (Continuacion)')}) Tj ET")
+            y -= 16.0
+
+        c.append("0.15 0.22 0.33 rg")
+        c.append(f"{margin_x:.1f} {y - header_h + 6:.1f} {W - 2*margin_x:.1f} {header_h:.1f} re f")
+        c.append("1 1 1 rg")
+        ty = y - 11.0
+        c.append(f"BT /F2 9.5 Tf {col_prod_x:.1f} {ty:.1f} Td ({_pdf_escape('PRODUCTO')}) Tj ET")
+        h_usd = "PRECIO ($)"
+        w_usd = sum(_char_width_aprox(ch, 9.5) for ch in h_usd)
+        c.append(f"BT /F2 9.5 Tf {col_usd_right - w_usd:.1f} {ty:.1f} Td ({_pdf_escape(h_usd)}) Tj ET")
+        h_bs = "PRECIO (Bs.)"
+        w_bs = sum(_char_width_aprox(ch, 9.5) for ch in h_bs)
+        c.append(f"BT /F2 9.5 Tf {col_bs_right - w_bs:.1f} {ty:.1f} Td ({_pdf_escape(h_bs)}) Tj ET")
+
+        return c, y - header_h + 6.0
+
+    def cerrar_pagina(c, p_num):
+        c.append("0.45 0.48 0.52 rg")
+        pie = f"Pagina {p_num}"
+        c.append(f"BT /F1 8.5 Tf {W - margin_x - 45.0:.1f} 26.0 Td ({_pdf_escape(pie)}) Tj ET")
+        paginas_cmds.append("\n".join(c))
+
+    page_num = 1
+    cmds, cur_y = iniciar_pagina(True)
+
+    if not filas:
+        cmds.append("0.2 0.2 0.2 rg")
+        cmds.append(f"BT /F1 10 Tf {col_prod_x:.1f} {cur_y - 18.0:.1f} Td ({_pdf_escape('No hay productos registrados en el inventario.')}) Tj ET")
+    else:
+        for idx, (nom, p_usd_txt, p_bs_txt) in enumerate(filas):
+            if cur_y - row_h < bottom_y:
+                cerrar_pagina(cmds, page_num)
+                page_num += 1
+                cmds, cur_y = iniciar_pagina(False)
+
+            if idx % 2 == 1:
+                cmds.append("0.96 0.97 0.98 rg")
+                cmds.append(f"{margin_x:.1f} {cur_y - row_h:.1f} {W - 2*margin_x:.1f} {row_h:.1f} re f")
+
+            cmds.append("0.88 0.90 0.92 RG 0.4 w")
+            cmds.append(f"{margin_x:.1f} {cur_y - row_h:.1f} m {W - margin_x:.1f} {cur_y - row_h:.1f} l S")
+
+            ty = cur_y - 14.0
+            nom_fit = _truncar_texto_pdf(nom, col_prod_max_w, 9.5)
+            cmds.append("0.10 0.12 0.15 rg")
+            cmds.append(f"BT /F1 9.5 Tf {col_prod_x:.1f} {ty:.1f} Td ({_pdf_escape(nom_fit)}) Tj ET")
+
+            w_u = sum(_char_width_aprox(ch, 9.5) for ch in p_usd_txt)
+            cmds.append("0.08 0.35 0.18 rg")
+            cmds.append(f"BT /F2 9.5 Tf {col_usd_right - w_u:.1f} {ty:.1f} Td ({_pdf_escape(p_usd_txt)}) Tj ET")
+
+            w_b = sum(_char_width_aprox(ch, 9.5) for ch in p_bs_txt)
+            cmds.append("0.20 0.24 0.30 rg")
+            cmds.append(f"BT /F1 9.5 Tf {col_bs_right - w_b:.1f} {ty:.1f} Td ({_pdf_escape(p_bs_txt)}) Tj ET")
+
+            cur_y -= row_h
+
+    cerrar_pagina(cmds, page_num)
+
+    objects = []
+    num_pages = len(paginas_cmds)
+    page_obj_ids = [5 + i * 2 for i in range(num_pages)]
+    kids_str = " ".join(f"{pid} 0 R" for pid in page_obj_ids)
+
+    objects.append(b"<< /Type /Catalog /Pages 2 0 R >>")
+    objects.append(f"<< /Type /Pages /Kids [ {kids_str} ] /Count {num_pages} >>".encode("ascii"))
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")
+
+    for i, stream_txt in enumerate(paginas_cmds):
+        c_id = 5 + i * 2 + 1
+        stream_bytes = stream_txt.encode("cp1252", errors="replace")
+        page_dict = (
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {int(W)} {int(H)}] "
+            f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> "
+            f"/Contents {c_id} 0 R >>"
+        ).encode("ascii")
+        content_obj = (
+            f"<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
+            + stream_bytes
+            + b"\nendstream"
+        )
+        objects.append(page_dict)
+        objects.append(content_obj)
+
+    buf = io.BytesIO()
+    buf.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = [0]
+    for idx, obj_bytes in enumerate(objects, start=1):
+        offsets.append(buf.tell())
+        buf.write(f"{idx} 0 obj\n".encode("ascii"))
+        buf.write(obj_bytes)
+        buf.write(b"\nendobj\n")
+
+    xref_pos = buf.tell()
+    buf.write(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    buf.write(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        buf.write(f"{off:010d} 00000 n \n".encode("ascii"))
+
+    trailer = (
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+        f"startxref\n{xref_pos}\n%%EOF"
+    ).encode("ascii")
+    buf.write(trailer)
+    return buf.getvalue()
+
 def parse_float(val, default=0.0):
     if val is None:
         return default
@@ -694,6 +874,17 @@ elif modulo == "📦 Inventario y Productos":
     df_prod_all = cargar_productos()
     
     with tab_inv:
+        if not df_prod_all.empty:
+            pdf_precios_bytes = generar_pdf_inventario_precios(df_prod_all, tasa_dolar)
+            st.download_button(
+                label="📄 Descargar Lista de Precios (PDF)",
+                data=pdf_precios_bytes,
+                file_name=f"Inventario_Precios_{datetime.now().strftime('%Y%m%d')}.pdf",
+                mime="application/pdf",
+                type="primary",
+                key="btn_pdf_inventario_precios"
+            )
+        
         col_f1, col_f2 = st.columns(2)
         with col_f1:
             cat_filtro = st.selectbox("🔍 Categoría:", ["Todas las Categorías"] + lista_cats_db)
