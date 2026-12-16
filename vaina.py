@@ -1553,7 +1553,8 @@ elif modulo == "👥 Control de Deudores (Fiados)":
             
             clientes_abono_lista = [f"Abono Deuda - {c}" for c in clientes_lista]
             df_all_abonos = consultar_df(f"""
-                SELECT cliente, fecha, subtotal, total, metodo_pago
+                SELECT cliente, fecha, subtotal, total, metodo_pago,
+                       monto_efectivo_usd, monto_efectivo_bs, monto_pago_movil, monto_punto
                 FROM ventas_maestro
                 WHERE cliente IN ({placeholders})
                   AND metodo_pago LIKE 'Abono%'
@@ -1796,6 +1797,33 @@ elif modulo == "👥 Control de Deudores (Fiados)":
                             key=f"fmt_wa_{d_id}"
                         )
                         
+                        def _fmt_fecha_corta(f_str):
+                            s = str(f_str)
+                            try:
+                                return datetime.strptime(s[:19], "%Y-%m-%d %H:%M:%S").strftime("%d/%m/%Y")
+                            except Exception:
+                                return s[:10]
+
+                        def _fmt_via_abono(ab_row):
+                            met = str(ab_row.get('metodo_pago', '') or '').replace("Abono - ", "").strip()
+                            ab_u = float(ab_row.get('subtotal', 0.0) or 0.0)
+                            if met == "Efectivo (Divisa/USD)":
+                                return f"${ab_u:,.2f} _(Efectivo USD)_"
+                            elif met == "Efectivo (Bolívares)":
+                                m_bs = float(ab_row.get('monto_efectivo_bs', 0.0) or 0.0)
+                                bs_txt = f" — {m_bs:,.2f} Bs." if m_bs > 0 else ""
+                                return f"${ab_u:,.2f} _(Efectivo Bs.{bs_txt})_"
+                            elif met == "Pago Móvil / Transferencia":
+                                m_bs = float(ab_row.get('monto_pago_movil', 0.0) or 0.0)
+                                bs_txt = f" — {m_bs:,.2f} Bs." if m_bs > 0 else ""
+                                return f"${ab_u:,.2f} _(Pago Móvil / Transf.{bs_txt})_"
+                            elif met == "Punto de Venta (Tarjeta)":
+                                m_ptv = float(ab_row.get('monto_punto', 0.0) or 0.0)
+                                m_bruto_bs = (m_ptv / 0.98) if m_ptv > 0 else 0.0
+                                bs_txt = f" — {m_bruto_bs:,.2f} Bs." if m_bruto_bs > 0 else ""
+                                return f"${ab_u:,.2f} _(Punto de Venta{bs_txt})_"
+                            return f"${ab_u:,.2f} _({met})_" if met else f"${ab_u:,.2f}"
+
                         lineas_wa = [
                             f"Hola *{cliente_actual}*, saludos de *Punto Yali* 👋",
                             f"Te compartimos el resumen de tu cuenta pendiente al día *{datetime.now().strftime('%d/%m/%Y')}*:",
@@ -1803,12 +1831,6 @@ elif modulo == "👥 Control de Deudores (Fiados)":
                         ]
                         if not df_art_cli.empty:
                             df_wa = df_art_cli.copy()
-                            def _fmt_fecha_corta(f_str):
-                                s = str(f_str)
-                                try:
-                                    return datetime.strptime(s[:19], "%Y-%m-%d %H:%M:%S").strftime("%d/%m/%Y")
-                                except Exception:
-                                    return s[:10]
                             df_wa['_fecha_dia'] = df_wa['fecha'].apply(_fmt_fecha_corta)
                             
                             if formato_wa == "Agrupado por día":
@@ -1833,6 +1855,16 @@ elif modulo == "👥 Control de Deudores (Fiados)":
                                     c_lbl = f"{cant:.3f}Kg" if es_pes else f"{int(cant)}x"
                                     lineas_wa.append(f"• {c_lbl} {art['nombre']} _({art['_fecha_dia']})_: ${sub_u:.2f}")
                                 lineas_wa.append("")
+
+                        if not df_ab_cli.empty:
+                            df_ab_wa = df_ab_cli.sort_values(by="fecha", ascending=True)
+                            lineas_wa.append("✅ *Abonos Realizados:*")
+                            for _, ab in df_ab_wa.iterrows():
+                                f_ab_corta = _fmt_fecha_corta(ab['fecha'])
+                                detalle_ab = _fmt_via_abono(ab)
+                                lineas_wa.append(f"  • {f_ab_corta}: -{detalle_ab}")
+                            lineas_wa.append("")
+
                         lineas_wa.append(f"💰 *Saldo Pendiente:* ${saldo_usd:,.2f} ({saldo_bs:,.2f} Bs. a tasa {tasa_dolar:,.2f})")
                         lineas_wa.append("¡Gracias por tu preferencia! 🙏")
                         
